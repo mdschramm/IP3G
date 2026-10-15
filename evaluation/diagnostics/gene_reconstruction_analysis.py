@@ -34,9 +34,9 @@ REQUIRES:
     <config.artifact_dir>/resized_expressions.npy     — (N_samples, H, W, channels) images
 
 USAGE:
-    python -m evaluation.gene_reconstruction_analysis
-    python -m evaluation.gene_reconstruction_analysis --width 256 --height 256 --channels 1
-    python -m evaluation.gene_reconstruction_analysis --width 512 --height 512 --channels 1
+    python -m evaluation.diagnostics.gene_reconstruction_analysis
+    python -m evaluation.diagnostics.gene_reconstruction_analysis --width 256 --height 256 --channels 1
+    python -m evaluation.diagnostics.gene_reconstruction_analysis --width 512 --height 512 --channels 1
 """
 
 import os

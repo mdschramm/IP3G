@@ -3,7 +3,7 @@
 Generate a synthetic replica of the diffusion model's own training split (M6).
 
 WHY A REPLICA AND NOT M5's SYNTHETIC SET
-    evaluation/synthetic_fidelity.py (M5) conditions on the TEST split's label
+    evaluation/gates/synthetic_fidelity.py (M5) conditions on the TEST split's label
     rows, because it is comparing distributions against the test set. This script
     conditions on the TRAIN split's label rows, because it is building a drop-in
     replacement for the training data — Viñas et al. §5.2.2 trains a classifier

@@ -42,7 +42,7 @@ from preprocessing.artifact_paths import DEFAULT_CONFIG
 PREPROCESSING_DIR  = DEFAULT_CONFIG.artifact_dir
 CLASSIFIER_DIR     = "output/classifier/remote"
 CLASSIFIER_WEIGHTS = "classifier_weights_only.keras"
-OUTPUT_DIR         = "evaluation/difficult_classes"
+OUTPUT_DIR         = os.path.join(DEFAULT_CONFIG.evaluation_dir, "difficult_classes")
 
 DIFFICULT_CLASSES = [8, 9, 10, 13]
 

@@ -1,4 +1,5 @@
 from classifer.Classifier import load_data, get_model, precision_m, recall_m, f1_m
+from classifer.training_data import ImageBatches
 import os
 import tensorflow as tf
 import numpy as np
@@ -6,17 +7,20 @@ import csv
 import argparse
 from datetime import datetime
 
-from preprocessing.artifact_paths import DEFAULT_CONFIG
+from preprocessing.artifact_paths import DEFAULT_CONFIG, model_output_dir
 
 RUN_MODE = os.environ.get("RUN_MODE", "local")
 
 PREPROCESSING_DIR = DEFAULT_CONFIG.artifact_dir
-# Download remotely trained classifer
-CLASSIFIER_DIR = f"output/classifier/remote"
+# Download remotely trained classifer. model_output_dir is RUN_DATASET-aware (nests
+# non-GTEx corpora, e.g. output/classifier/remote/tcga/) — run_mode is pinned to
+# "remote" regardless of the local RUN_MODE env var, since evaluation always reads
+# the remotely-trained model, never a local sanity-check one.
+CLASSIFIER_DIR = model_output_dir("classifier", run_mode="remote")
 # Download remotely trained GAN
-GAN_DIR = f"output/gan/remote"
+GAN_DIR = model_output_dir("gan", run_mode="remote")
 # Use diagnostic diffusion for comparison
-DIFFUSION_DIR = f"output/diffusion/diagnostic"
+DIFFUSION_DIR = model_output_dir("diffusion", run_mode="diagnostic")
 FEATURE_FILE = "resized_expressions.npy"
 LABEL_FILE = "y_primary_disease_or_tissue.npy"
 
@@ -204,7 +208,9 @@ def evaluate_accuracy(feature_file=None, label_file=None):
     feat_path = feature_file if feature_file else f"{PREPROCESSING_DIR}/{FEATURE_FILE}"
     label_path = label_file if label_file else f"{PREPROCESSING_DIR}/{LABEL_FILE}"
 
-    x_train, x_val, y_train, y_val, num_classes = load_data(feat_path, label_path)
+    x, y, train_idx, val_idx, num_classes = load_data(feat_path, label_path)
+    train_ds = ImageBatches(x, y, train_idx, batch_size=32)
+    val_ds = ImageBatches(x, y, val_idx, batch_size=32)
 
     weights_path = f"{CLASSIFIER_DIR}/{CLASSIFIER_WEIGHTS_FILE}"
     model = tf.keras.models.load_model(
@@ -212,11 +218,11 @@ def evaluate_accuracy(feature_file=None, label_file=None):
         custom_objects={'precision_m': precision_m, 'recall_m': recall_m, 'f1_m': f1_m}
     )
     print(f"Loaded weights from {weights_path}")
-    
+
     print("Training set evaluation:")
-    model.evaluate(x_train, y_train)
+    model.evaluate(train_ds)
     print("\nValidation set evaluation:")
-    model.evaluate(x_val, y_val)
+    model.evaluate(val_ds)
 
 def evaluate_per_class_accuracy(feature_file=None, label_file=None, output_file=None):
     """
@@ -225,7 +231,10 @@ def evaluate_per_class_accuracy(feature_file=None, label_file=None, output_file=
     feat_path = feature_file if feature_file else f"{PREPROCESSING_DIR}/{FEATURE_FILE}"
     label_path = label_file if label_file else f"{PREPROCESSING_DIR}/{LABEL_FILE}"
 
-    x_train, x_val, y_train, y_val, num_classes = load_data(feat_path, label_path)
+    x, y, train_idx, val_idx, num_classes = load_data(feat_path, label_path)
+    y_train, y_val = y[train_idx], y[val_idx]
+    train_ds = ImageBatches(x, y, train_idx, batch_size=32)
+    val_ds = ImageBatches(x, y, val_idx, batch_size=32)
 
     weights_path = f"{CLASSIFIER_DIR}/{CLASSIFIER_WEIGHTS_FILE}"
     model = tf.keras.models.load_model(
@@ -234,12 +243,14 @@ def evaluate_per_class_accuracy(feature_file=None, label_file=None, output_file=
     )
     print(f"Loaded weights from {weights_path}")
 
-    X = np.concatenate([x_train, x_val], axis=0)
-    y = np.concatenate([y_train, y_val], axis=0)
-
-    predictions = model.predict(X, verbose=0)
-    predicted_classes = np.argmax(predictions, axis=1)
-    true_classes = np.argmax(y, axis=1)
+    # Predict via the ImageBatches generators (mmap-backed, batch_size at a time)
+    # and concatenate only the (tiny, [N,num_classes]) prediction arrays, not the
+    # images themselves — load_data's train_idx/val_idx are pre-sorted, so this
+    # lines up exactly with y_train/y_val's row order (see load_data's docstring).
+    predictions_train = model.predict(train_ds, verbose=0)
+    predictions_val = model.predict(val_ds, verbose=0)
+    predicted_classes = np.argmax(np.concatenate([predictions_train, predictions_val]), axis=1)
+    true_classes = np.argmax(np.concatenate([y_train, y_val]), axis=1)
 
     results = []
     for i in range(num_classes):
@@ -276,7 +287,8 @@ def evaluate_confidence(output_file=None, feature_file=None, label_file=None):
     feat_path = feature_file if feature_file else f"{PREPROCESSING_DIR}/{FEATURE_FILE}"
     label_path = label_file if label_file else f"{PREPROCESSING_DIR}/{LABEL_FILE}"
 
-    x_train, x_val, y_train, y_val, num_classes = load_data(feat_path, label_path)
+    x, y, train_idx, val_idx, num_classes = load_data(feat_path, label_path)
+    y_train = y[train_idx]
 
     weights_path = f"{CLASSIFIER_DIR}/{CLASSIFIER_WEIGHTS_FILE}"
     model = tf.keras.models.load_model(
@@ -290,24 +302,28 @@ def evaluate_confidence(output_file=None, feature_file=None, label_file=None):
     else:
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         csv_filename = f"{CLASSIFIER_DIR}/class-confidence-{timestamp}.csv"
-    
+
     results = []
-    
+
     for i in range(num_classes):
-        class_images = x_train[y_train[:, i] == 1]
+        # Fancy-index the mmap directly with this class's actual row positions in x —
+        # materializes only these samples (usually far fewer than the whole train
+        # split), not x_train[y_train[:,i]==1] against a pre-materialized x_train.
+        class_positions = train_idx[y_train[:, i] == 1]
+        class_images = np.asarray(x[class_positions], dtype=np.float32)
         class_predictions = model.predict(class_images)
-        
+
         # Get predicted class for each image (argmax across classes)
         predicted_classes = np.argmax(class_predictions, axis=1)
         most_common = np.bincount(predicted_classes).argmax()
-        
+
         # Confidence: percentage of images correctly predicted as class i
         confidence = np.mean(predicted_classes == most_common)
-        
+
         # Accuracy: percentage of images correctly predicted as their true class
-        true_classes = np.argmax(y_train[y_train[:, i] == 1], axis=1)
+        true_classes = np.argmax(y[class_positions], axis=1)
         accuracy = np.mean(predicted_classes == true_classes)
-        
+
         n_samples = len(class_images)
         print(f"Class {i}: most_common={most_common}, confidence={confidence:.4f}, accuracy={accuracy:.4f}, n_samples={n_samples}")
         

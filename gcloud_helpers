@@ -92,6 +92,8 @@ run_remote_preprocess() {
         -v $GCLOUD_MOUNT_POINT/GTEX_phenotype:/app/GTEX_phenotype:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_RSEM_Hugo_norm_count:/app/gtex_RSEM_Hugo_norm_count:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_gene_expected_count:/app/gtex_gene_expected_count:ro \
+        -v $GCLOUD_MOUNT_POINT/TCGA_phenotype_denseDataOnlyDownload.tsv:/app/TCGA_phenotype_denseDataOnlyDownload.tsv:ro \
+        -v $GCLOUD_MOUNT_POINT/tcga_RSEM_Hugo_norm_count:/app/tcga_RSEM_Hugo_norm_count:ro \
         -v $VM_OUTPUT_BASE/preprocessing:/app/output/preprocessing \
         $GCLOUD_ARTIFACTORY_HOST/$GCLOUD_PROJECT_NAME/$GCLOUD_REPO/$GCLOUD_IMAGE:$GCLOUD_TAG $script"
 }
@@ -111,11 +113,14 @@ run_remote() {
         -v $GCLOUD_MOUNT_POINT/GTEX_phenotype:/app/GTEX_phenotype:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_RSEM_Hugo_norm_count:/app/gtex_RSEM_Hugo_norm_count:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_gene_expected_count:/app/gtex_gene_expected_count:ro \
+        -v $GCLOUD_MOUNT_POINT/TCGA_phenotype_denseDataOnlyDownload.tsv:/app/TCGA_phenotype_denseDataOnlyDownload.tsv:ro \
+        -v $GCLOUD_MOUNT_POINT/tcga_RSEM_Hugo_norm_count:/app/tcga_RSEM_Hugo_norm_count:ro \
         -v $VM_OUTPUT_BASE/preprocessing:/app/output/preprocessing:ro \
         -v $VM_OUTPUT_BASE/gan/remote:/app/output/gan/remote \
         -v $VM_OUTPUT_BASE/classifier/remote:/app/output/classifier/remote \
         -v $VM_OUTPUT_BASE/diffusion/remote:/app/output/diffusion/remote \
         -v $VM_OUTPUT_BASE/diffusion/diagnostic:/app/output/diffusion/diagnostic \
+        -v $VM_OUTPUT_BASE/diffusion/finetune_excluded:/app/output/diffusion/finetune_excluded \
         -v $VM_OUTPUT_BASE/evaluation:/app/output/evaluation \
         $GCLOUD_ARTIFACTORY_HOST/$GCLOUD_PROJECT_NAME/$GCLOUD_REPO/$GCLOUD_IMAGE:$GCLOUD_TAG $script"
 }
@@ -135,11 +140,14 @@ run_remote_fg() {
         -v $GCLOUD_MOUNT_POINT/GTEX_phenotype:/app/GTEX_phenotype:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_RSEM_Hugo_norm_count:/app/gtex_RSEM_Hugo_norm_count:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_gene_expected_count:/app/gtex_gene_expected_count:ro \
+        -v $GCLOUD_MOUNT_POINT/TCGA_phenotype_denseDataOnlyDownload.tsv:/app/TCGA_phenotype_denseDataOnlyDownload.tsv:ro \
+        -v $GCLOUD_MOUNT_POINT/tcga_RSEM_Hugo_norm_count:/app/tcga_RSEM_Hugo_norm_count:ro \
         -v $VM_OUTPUT_BASE/preprocessing:/app/output/preprocessing:ro \
         -v $VM_OUTPUT_BASE/gan/remote:/app/output/gan/remote \
         -v $VM_OUTPUT_BASE/classifier/remote:/app/output/classifier/remote \
         -v $VM_OUTPUT_BASE/diffusion/remote:/app/output/diffusion/remote \
         -v $VM_OUTPUT_BASE/diffusion/diagnostic:/app/output/diffusion/diagnostic \
+        -v $VM_OUTPUT_BASE/diffusion/finetune_excluded:/app/output/diffusion/finetune_excluded \
         -v $VM_OUTPUT_BASE/evaluation:/app/output/evaluation \
         $GCLOUD_ARTIFACTORY_HOST/$GCLOUD_PROJECT_NAME/$GCLOUD_REPO/$GCLOUD_IMAGE:$GCLOUD_TAG $script"
 }
@@ -206,6 +214,118 @@ push_output_to_gcs() {
     echo "Outputs at gs://$GCS_BUCKET_NAME/output/"
 }
 
+# Push every artifact of one dataset's experiment from VM -> GCS, mirroring the
+# VM layout so each file lands at its canonical gs:// path.
+#
+# Use this rather than push_output_to_gcs when archiving a finished experiment:
+# push_output_to_gcs iterates gan/classifier/diffusion only, so it silently
+# SKIPS output/evaluation/ — where every gate result lives.
+#
+# THIS DRIVES THE VM OVER `gcloud compute ssh`, so it needs working local gcloud
+# credentials and network. When the local machine cannot reach Google (egress
+# blocked, VPN, DNS policy — the symptom is
+# "There was a problem refreshing your current auth tokens" wrapping an
+# HTTPSConnectionPool/NameResolutionError, which is a CONNECTION failure, not an
+# expired grant), use `experiment_export_script` instead: it prints a
+# self-contained script to paste into a browser/console SSH session on the VM.
+#
+# Usage: push_experiment_to_gcs [dataset] [--dry-run]
+#   push_experiment_to_gcs rnaseqdb --dry-run
+#   push_experiment_to_gcs rnaseqdb
+push_experiment_to_gcs() {
+    local ds="${1:-${RUN_DATASET:-rnaseqdb}}"
+    local dry=""
+    [ "${2:-}" = "--dry-run" ] && dry="-n" && echo ">>> DRY RUN — nothing will be written"
+
+    # No -d: the bucket holds archives absent from the VM (notably
+    # checkpoints/A4_reference_*/, the only surviving copy of the A=4 model),
+    # and -d would delete them.
+    local rels=(
+        "evaluation/$ds"
+        "diffusion/diagnostic/$ds"
+        "classifier/remote/$ds"
+        "preprocessing/$ds"
+    )
+    for rel in "${rels[@]}"; do
+        echo ""
+        echo ">>> $rel"
+        gcloud compute ssh $INSTANCE_NAME --zone=$GCLOUD_INSTANCE_ZONE --command="
+            if sudo test -d $VM_OUTPUT_BASE/$rel; then
+              echo \"    \$(sudo du -sh $VM_OUTPUT_BASE/$rel | cut -f1)\"
+              sudo gsutil -m rsync -r $dry $VM_OUTPUT_BASE/$rel gs://$GCS_BUCKET_NAME/output/$rel
+            else
+              echo '    skip — not present on VM'
+            fi"
+    done
+
+    echo ""
+    echo ">>> verify (VM file count vs GCS file count)"
+    for rel in "${rels[@]}"; do
+        gcloud compute ssh $INSTANCE_NAME --zone=$GCLOUD_INSTANCE_ZONE --command="
+            sudo test -d $VM_OUTPUT_BASE/$rel || exit 0
+            v=\$(sudo find $VM_OUTPUT_BASE/$rel -type f | wc -l)
+            g=\$(gsutil ls -r 'gs://$GCS_BUCKET_NAME/output/$rel/**' 2>/dev/null | grep -vc '/\$')
+            printf '    %-34s VM %5s  GCS %5s\n' '$rel' \"\$v\" \"\$g\""
+    done
+    echo ""
+    echo "Experiment archived to gs://$GCS_BUCKET_NAME/output/ (dataset: $ds)"
+}
+
+# Print a self-contained export script to paste into a VM console SSH session.
+#
+# Needs NO local network or gcloud credentials — it only writes text to stdout.
+# Use when the local machine cannot reach Google but the VM is reachable through
+# the browser console. The emitted script runs entirely on the VM using its
+# attached service account.
+#
+# Usage: experiment_export_script [dataset]        # then copy-paste the output
+experiment_export_script() {
+    local ds="${1:-${RUN_DATASET:-rnaseqdb}}"
+    local bucket="${GCS_BUCKET_NAME:-mark-ip3g-data}"
+    # Quoted heredoc: nothing is expanded here, so the emitted script is exactly
+    # as written. The two placeholders are substituted afterwards by sed.
+    cat <<'EOS' | sed -e "s|@@DS@@|$ds|g" -e "s|@@BUCKET@@|$bucket|g"
+#!/usr/bin/env bash
+# Paste into a VM console SSH session. Exports the @@DS@@ experiment to GCS.
+#   bash exp.sh --dry-run    # preview
+#   bash exp.sh              # transfer
+set -uo pipefail
+BUCKET="gs://@@BUCKET@@"
+SRC="$HOME/output"
+DRY=""
+[ "${1:-}" = "--dry-run" ] && DRY="-n" && echo ">>> DRY RUN - nothing written"
+
+# sudo: the container writes as root, so a plain read of these dirs is denied.
+# No -d on rsync: the bucket holds archives absent from this VM (notably
+# checkpoints/A4_reference_*/, the only surviving copy of the A=4 model).
+sync_dir() {
+  local rel="$1" label="$2"
+  if ! sudo test -d "$SRC/$rel"; then echo "-- skip  $label"; return 0; fi
+  echo ""
+  echo ">>> $label ($(sudo du -sh "$SRC/$rel" | cut -f1))"
+  sudo gsutil -m rsync -r $DRY "$SRC/$rel" "$BUCKET/output/$rel" || echo "!! FAILED: $label"
+}
+
+sync_dir "evaluation/@@DS@@"           "evaluation - gate JSONs + figures (push_output_to_gcs SKIPS this)"
+sync_dir "diffusion/diagnostic/@@DS@@" "diffusion - checkpoints, replica, grid"
+sync_dir "classifier/remote/@@DS@@"    "classifier - M6 metric sets"
+sync_dir "preprocessing/@@DS@@"        "preprocessing - covariate labels + vocab"
+
+echo ""
+echo "=== VERIFY (VM file count vs GCS file count) ==="
+for rel in evaluation/@@DS@@ diffusion/diagnostic/@@DS@@ classifier/remote/@@DS@@ preprocessing/@@DS@@; do
+  if ! sudo test -d "$SRC/$rel"; then continue; fi
+  v=$(sudo find "$SRC/$rel" -type f | wc -l)
+  g=$(gsutil ls -r "$BUCKET/output/$rel/**" 2>/dev/null | grep -vc '/$')
+  printf '  %-36s VM %5s  GCS %5s\n' "$rel" "$v" "$g"
+done | tee "$HOME/@@DS@@_export_manifest.txt"
+
+echo ""
+echo "checkpoints now in GCS:"
+gsutil ls "$BUCKET/output/diffusion/diagnostic/@@DS@@/checkpoints/" 2>/dev/null | grep -E 'diffusion_model_(ema|final|step)' || echo "  (none - investigate before deleting the VM)"
+EOS
+}
+
 # Download all outputs from GCS to local ./output/ directory
 download_output_from_gcs() {
     echo "Downloading outputs from GCS to ./output/"
@@ -256,7 +376,7 @@ docker_login_remote() {
 
 enable_permissions_on_output_dir_for_docker() {
     echo "Creating output directories on $INSTANCE_NAME"
-    for dir in preprocessing gan/remote classifier/remote diffusion/remote diffusion/diagnostic; do
+    for dir in preprocessing gan/remote classifier/remote diffusion/remote diffusion/diagnostic diffusion/finetune_excluded; do
         gcloud compute ssh $INSTANCE_NAME --zone=$GCLOUD_INSTANCE_ZONE --command="sudo mkdir -p $VM_OUTPUT_BASE/$dir"
     done
 }
@@ -364,6 +484,8 @@ debug_remote_preprocess() {
         -v $GCLOUD_MOUNT_POINT/GTEX_phenotype:/app/GTEX_phenotype:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_RSEM_Hugo_norm_count:/app/gtex_RSEM_Hugo_norm_count:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_gene_expected_count:/app/gtex_gene_expected_count:ro \
+        -v $GCLOUD_MOUNT_POINT/TCGA_phenotype_denseDataOnlyDownload.tsv:/app/TCGA_phenotype_denseDataOnlyDownload.tsv:ro \
+        -v $GCLOUD_MOUNT_POINT/tcga_RSEM_Hugo_norm_count:/app/tcga_RSEM_Hugo_norm_count:ro \
         -v $VM_OUTPUT_BASE/preprocessing:/app/output/preprocessing \
         $GCLOUD_ARTIFACTORY_HOST/$GCLOUD_PROJECT_NAME/$GCLOUD_REPO/$GCLOUD_IMAGE:$GCLOUD_TAG $script; \
         sudo docker rm $name"
@@ -388,6 +510,8 @@ run_remote_diagnostics() {
         -v $GCLOUD_MOUNT_POINT/GTEX_phenotype:/app/GTEX_phenotype:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_RSEM_Hugo_norm_count:/app/gtex_RSEM_Hugo_norm_count:ro \
         -v $GCLOUD_MOUNT_POINT/gtex_gene_expected_count:/app/gtex_gene_expected_count:ro \
+        -v $GCLOUD_MOUNT_POINT/TCGA_phenotype_denseDataOnlyDownload.tsv:/app/TCGA_phenotype_denseDataOnlyDownload.tsv:ro \
+        -v $GCLOUD_MOUNT_POINT/tcga_RSEM_Hugo_norm_count:/app/tcga_RSEM_Hugo_norm_count:ro \
         -v $VM_OUTPUT_BASE/preprocessing:/app/output/preprocessing:ro \
         -v $VM_OUTPUT_BASE/diffusion/remote:/app/output/diffusion/remote:ro \
         -v $VM_OUTPUT_BASE/diffusion/diagnostic:/app/output/diffusion/diagnostic:ro \

@@ -1,6 +1,9 @@
 GTEX_phenotype
 gtex_RSEM_Hugo_norm_count
 gtex_gene_expected_count
+TCGA_phenotype_denseDataOnlyDownload.tsv
+tcga_RSEM_Hugo_norm_count
+Survival_SupplementalTable_S1_20171025_xena_sp
 notes.md
 .DS_Store
 __pycache__
@@ -12,3 +15,6 @@ legacy/
 evaluation/*.csv
 evaluation/explore/*.png
 data/
+claude_session_handoffs/
+local_mem_test/
+artifact_build/

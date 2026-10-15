@@ -23,13 +23,12 @@ from diffusion.diffusion_config import get_config, print_config
 from diffusion.diffusion_model import build_unet
 import diffusion.diffusion_utils as diffusion_utils
 from preprocessing.artifact_paths import DEFAULT_CONFIG, PreprocessingConfig
-from preprocessing.filter_utils import filter_classes
 from preprocessing.label_frame import load_attribute_codes
 
 
 class EMA:
     """Exponential Moving Average for model weights."""
-    
+
     def __init__(self, model, decay=0.9999):
         self.model = model
         self.decay = decay
@@ -44,7 +43,7 @@ class EMA:
             for w in model.trainable_weights
         ]
         self._applied = False
-        
+
     @tf.function
     def update(self):
         """Update shadow weights with EMA of current training weights."""
@@ -60,7 +59,7 @@ class EMA:
         data = np.load(path)
         for i, w in enumerate(self.shadow_weights):
             w.assign(data[f'w_{i}'])
-    
+
     def apply(self):
         """Back up current training weights and load EMA weights into the model."""
         if self._applied:
@@ -424,20 +423,45 @@ def load_factorized_labels(config, attribute_sizes):
     return load_attribute_codes(config, attribute_sizes)
 
 
-def factorized_monitoring_labels(attribute_sizes, num_samples):
-    """Sweep the FIRST attribute (tissue), null every other one.
+def factorized_monitoring_labels(attribute_sizes, num_samples, sweep_index=0):
+    """Sweep ONE attribute across its vocabulary, null every other one.
 
     Monitoring samples exist to show whether conditioning is being used at all.
     Sweeping one attribute while nulling the rest makes that visible directly:
-    if the grid rows differ, the tissue table has learned something; if they are
-    interchangeable, it has not. Holding the others at real codes instead would
-    confound the two.
+    if the grid rows differ, that attribute's table has learned something; if
+    they are interchangeable, it has not. Holding the others at real codes
+    instead would confound the two.
+
+    sweep_index selects which table is under observation. It defaults to 0
+    (tissue), which is the right default because tissue is the attribute whose
+    failure would invalidate everything else. But with a wide factorized
+    corpus the interesting question is often a specific covariate — pointing
+    this at `sex` gives a grid that must visibly differ or the covariate
+    conditioning is not working, and sex is the one attribute where that
+    judgment is unambiguous.
     """
+    if not 0 <= sweep_index < len(attribute_sizes):
+        raise IndexError(
+            f"sweep_index {sweep_index} out of range for {len(attribute_sizes)} "
+            f"attributes: {[name for name, _ in attribute_sizes]}"
+        )
     labels = np.empty((num_samples, len(attribute_sizes)), dtype=np.int32)
     for a, (_, vocab_size) in enumerate(attribute_sizes):
         labels[:, a] = vocab_size          # null token
-    labels[:, 0] = np.arange(num_samples) % attribute_sizes[0][1]
+    labels[:, sweep_index] = np.arange(num_samples) % attribute_sizes[sweep_index][1]
     return labels
+
+
+def resolve_monitor_index(attribute_sizes, monitor_attribute):
+    """Attribute name -> column index for factorized_monitoring_labels."""
+    if not monitor_attribute:
+        return 0
+    names = [name for name, _ in (attribute_sizes or [])]
+    if monitor_attribute not in names:
+        raise SystemExit(
+            f"--monitor-attribute {monitor_attribute!r} is not one of {names}"
+        )
+    return names.index(monitor_attribute)
 
 
 def generate_samples(model, config, num_samples=16, guidance_scale=3.0):
@@ -455,7 +479,10 @@ def generate_samples(model, config, num_samples=16, guidance_scale=3.0):
     )
     attribute_sizes = config.get('attributes')
     if attribute_sizes:
-        class_labels = factorized_monitoring_labels(attribute_sizes, num_samples)
+        class_labels = factorized_monitoring_labels(
+            attribute_sizes, num_samples,
+            resolve_monitor_index(attribute_sizes, config.get('monitor_attribute')),
+        )
         null_tokens = [v for _, v in attribute_sizes]
     else:
         class_labels = (np.arange(num_samples) % config['num_classes']).astype(np.int32)
@@ -536,111 +563,165 @@ def save_sample_grid(samples, step, output_dir, run_id='', seed_images=None):
 def plot_training_history(losses, lrs, output_path):
     """Plot training loss and learning rate."""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
-    
+
     # Loss
     ax1.plot(losses)
     ax1.set_xlabel('Step')
     ax1.set_ylabel('Loss')
     ax1.set_title('Training Loss')
     ax1.grid(True)
-    
+
     # Learning rate
     ax2.plot(lrs)
     ax2.set_xlabel('Step')
     ax2.set_ylabel('Learning Rate')
     ax2.set_title('Learning Rate Schedule')
     ax2.grid(True)
-    
+
     plt.tight_layout()
     plt.savefig(output_path, dpi=150, bbox_inches='tight')
     plt.close()
 
 
-def train(config, resume_from=None):
-    """
-    Main training function.
-    
-    Args:
-        config: Configuration dictionary
-        resume_from: Path to checkpoint to resume from (optional)
-    """
-    print_config(config)
-
-    run_id = datetime.now().strftime('%Y%m%d_%H%M%S')
-    print(f"  Run ID: {run_id}")
-
-    # Create directories
-    os.makedirs(config['checkpoint_dir'], exist_ok=True)
-    os.makedirs(config['sample_dir'], exist_ok=True)
-    
-    # Enable mixed precision if configured
+def _maybe_enable_mixed_precision(config):
+    """Enable Keras' global mixed_float16 policy if config['mixed_precision'] is set."""
     if config.get('mixed_precision', False):
         policy = keras.mixed_precision.Policy('mixed_float16')
         keras.mixed_precision.set_global_policy(policy)
         print("✅ Mixed precision training enabled (FP16)")
-    
-    # Load data
-    print("\n📊 Loading data...")
-    data_dir = config['data_dir']
-    # Cast features to float32 up-front: halves dataset memory vs. native float64
-    # and matches the model's compute dtype. copy=False avoids doubling memory
-    # (to ~16GB transient) when the array is already float32 on disk, as
-    # resized_expressions.npy currently is.
-    feature_path = os.path.join(data_dir, config['feature_file'])
-    attribute_sizes = config.get('attributes')
-    pcfg = PreprocessingConfig(config['image_size'], config['image_size'],
-                               config['in_channels'], dataset=DEFAULT_CONFIG.dataset)
 
-    # Row selection happens in two independent stages that compose into one index
-    # array:
-    #
-    #   split        the real train/test boundary. Every downstream consumer — the
-    #                synthetic replica, the classifier, M5 — has to see the SAME
-    #                partition, so it comes from the same make_split() the
-    #                classifiers call, over the same unfiltered label frame. Same
-    #                n, same seeded shuffle, same answer.
-    #   max_samples  a bounded probe, applied WITHIN the selection so that probing
-    #                a split-aware run still only ever touches training rows.
-    #
-    # A non-None `take` switches loading to an mmap gather, and that is the whole
-    # point: np.load(...)[train_idx] would hold the full 9.6 GB array and a 7.2 GB
-    # copy of it at the same time.
-    split_mode = config.get('split_mode') or 'none'
-    take = split_indices = None
+
+def _resolve_split_take(config, pcfg, split_mode):
+    """Resolve the train/test partition when config['split_mode'] requests one.
+
+    Row selection happens in two independent stages that compose into one index
+    array:
+
+      split        the real train/test boundary. Every downstream consumer — the
+                   synthetic replica, the classifier, M5 — has to see the SAME
+                   partition, so it comes from the same make_split() the
+                   classifiers call, over the same unfiltered label frame. Same
+                   n, same seeded shuffle, same answer.
+      max_samples  a bounded probe, applied WITHIN the selection so that probing
+                   a split-aware run still only ever touches training rows.
+
+    A non-None `take` switches loading to an mmap gather, and that is the whole
+    point: np.load(...)[train_idx] would hold the full 9.6 GB array and a 7.2 GB
+    copy of it at the same time.
+
+    Returns:
+        (take, split_indices) — both None if split_mode == 'none'. `take` is the
+        sorted train-index array; `split_indices` is (train_idx, test_idx), both
+        sorted, persisted later by _persist_split_indices.
+    """
+    if split_mode == 'none':
+        return None, None
+    import pandas as pd
+    if not os.path.exists(pcfg.labels_path):
+        raise FileNotFoundError(
+            f"--split {split_mode} needs a label frame at {pcfg.labels_path}, which "
+            f"the {pcfg.dataset} corpus does not have. Only corpora with a labels.csv "
+            "(rnaseqdb) can be split this way."
+        )
+    frame = pd.read_csv(pcfg.labels_path)
+    strat = {a: np.load(pcfg.y_attribute_path(a)) for a in ('tissue', 'condition')
+             if os.path.exists(pcfg.y_attribute_path(a))}
+    train_idx, test_idx = make_split(strat or None, frame, mode=split_mode)
+    split_indices = (np.sort(train_idx), np.sort(test_idx))
+    take = split_indices[0]
+    print(f"  Split '{split_mode}': training on {len(take)} of {len(frame)} samples, "
+          f"{len(test_idx)} held out")
+    return take, split_indices
+
+
+def _resolve_finetune_take(config, resume_from, split_mode):
+    """Resolve the oversampled-target + rehearsal-sample row selection for --finetune-classes.
+
+    Returns None if finetune_classes isn't configured. Raises ValueError if combined
+    with --split, or used without --resume (fine-tuning from random init defeats the
+    point of this mode).
+    """
+    finetune_classes = config.get('finetune_classes')
+    if not finetune_classes:
+        return None
     if split_mode != 'none':
-        import pandas as pd
-        if not os.path.exists(pcfg.labels_path):
-            raise FileNotFoundError(
-                f"--split {split_mode} needs a label frame at {pcfg.labels_path}, which "
-                f"the {pcfg.dataset} corpus does not have. Only corpora with a labels.csv "
-                "(rnaseqdb) can be split this way."
-            )
-        frame = pd.read_csv(pcfg.labels_path)
-        strat = {a: np.load(pcfg.y_attribute_path(a)) for a in ('tissue', 'condition')
-                 if os.path.exists(pcfg.y_attribute_path(a))}
-        train_idx, test_idx = make_split(strat or None, frame, mode=split_mode)
-        split_indices = (np.sort(train_idx), np.sort(test_idx))
-        take = split_indices[0]
-        print(f"  Split '{split_mode}': training on {len(take)} of {len(frame)} samples, "
-              f"{len(test_idx)} held out")
+        raise ValueError("finetune_classes cannot be combined with --split")
+    if not resume_from:
+        raise ValueError(
+            "finetune_classes requires --resume <checkpoint> — fine-tuning from "
+            "random init defeats the point of this mode."
+        )
+    data_dir = config['data_dir']
+    # y is tiny (a few MB) — load it directly rather than through the mmap-gather
+    # path in _load_training_arrays, just to decide which rows to take.
+    y_all = np.load(os.path.join(data_dir, config['label_file'])).astype(np.float32)
+    class_idx_all = np.argmax(y_all, axis=1)
+    target_idx = np.where(np.isin(class_idx_all, finetune_classes))[0]
+    rehearsal_per_class = config.get('rehearsal_per_class', 15)
+    oversample = config.get('target_oversample', 1)
+    rng = np.random.default_rng(0)
+    rehearsal_idx = []
+    for c in np.unique(class_idx_all):
+        if c in finetune_classes:
+            continue
+        pool = np.where(class_idx_all == c)[0]
+        rehearsal_idx.append(rng.choice(pool, min(rehearsal_per_class, len(pool)), replace=False))
+    rehearsal_idx = np.concatenate(rehearsal_idx)
+    take = np.concatenate([np.repeat(target_idx, oversample), rehearsal_idx])
+    rng.shuffle(take)
+    print(f"  Fine-tune selection: {len(target_idx)} target samples (classes {finetune_classes}) "
+          f"x{oversample} oversample + {len(rehearsal_idx)} rehearsal samples "
+          f"({rehearsal_per_class}/class) = {len(take)} total")
+    return take
 
+
+def _resolve_max_samples_take(config, take, feature_path):
+    """Compose an evenly-spaced bounded-probe selection on top of an existing `take`.
+
+    Bootstraps `take` from the full row range if it's None (no split/finetune
+    selection upstream). Returns `take` unchanged if max_samples isn't set.
+    """
     max_samples = config.get('max_samples')
-    if max_samples:
-        if take is None:
-            take = np.arange(len(np.load(feature_path, mmap_mode='r')), dtype=np.int64)
-        n_pool = len(take)
-        # Evenly spaced rather than a head slice: labels.csv is grouped by tissue,
-        # so take[:64] would be one tissue and would not exercise conditioning.
-        pick = np.linspace(0, n_pool - 1, min(max_samples, n_pool)).astype(np.int64)
-        take = take[pick]
-        print(f"  BOUNDED PROBE: {len(take)} of {n_pool} samples, evenly spaced")
+    if not max_samples:
+        return take
+    if take is None:
+        take = np.arange(len(np.load(feature_path, mmap_mode='r')), dtype=np.int64)
+    n_pool = len(take)
+    # Evenly spaced rather than a head slice: labels.csv is grouped by tissue,
+    # so take[:64] would be one tissue and would not exercise conditioning.
+    pick = np.linspace(0, n_pool - 1, min(max_samples, n_pool)).astype(np.int64)
+    take = take[pick]
+    print(f"  BOUNDED PROBE: {len(take)} of {n_pool} samples, evenly spaced")
+    return take
 
+
+def _load_training_arrays(config, pcfg, feature_path, take, attribute_sizes):
+    """Load the feature array (mmap gather vs. plain mmap) and label array for
+    the selected rows.
+
+    A non-None `take` selects a subset via mmap fancy-indexing — see
+    _resolve_split_take's docstring for why (avoids holding a full 9.6GB array
+    and a 7.2GB copy of it in memory at the same time). That subset is always
+    small enough to materialize as a dense array (--split/--max-samples/
+    --finetune-classes all select well under the full corpus).
+
+    When `take` is None (the full-corpus case), X_train is left as an mmap —
+    NOT loaded into a dense array. prepare_dataset_conditional_edm gathers
+    batches directly from it instead of needing its own full in-memory copy.
+    Materializing the full corpus here used to mean it was duplicated a
+    second time inside that function's tf.constant() host-pin: for TCGA's
+    10.3GB corpus, holding both peaked at ~24GB and OOM'd a 26GB VM even
+    though GTEx's smaller 8.2GB corpus fit. See local_mem_test/mem_probe.py
+    and CLAUDE.md's TCGA section for the local measurement that motivated
+    this (~65% peak-memory reduction on a like-for-like probe).
+    """
+    data_dir = config['data_dir']
     if take is not None:
         mm = np.load(feature_path, mmap_mode='r')
         X_train = np.asarray(mm[take], dtype=np.float32)
         del mm
     else:
-        X_train = np.load(feature_path).astype(np.float32, copy=False)
+        X_train = np.load(feature_path, mmap_mode='r')
 
     if attribute_sizes:
         y_train = load_factorized_labels(pcfg, attribute_sizes)
@@ -649,41 +730,64 @@ def train(config, resume_from=None):
     if take is not None:
         y_train = y_train[take]
 
-    print(f"  Features: {X_train.shape}")
+    print(f"  Features: {X_train.shape}" + ("" if take is not None else " (memory-mapped)"))
     print(f"  Labels: {y_train.shape}")
+    return X_train, y_train
 
-    excluded = config.get('excluded_classes', [])
-    if excluded:
-        X_train, y_train = filter_classes(X_train, y_train, excluded)
-        print(f"  Excluded classes {excluded}: {len(X_train)} samples remain")
 
-    # Load occupancy mask — constant across all batches
-    occ_mask_np = np.load(os.path.join(data_dir, 'pixel_occupancy_mask.npy')).astype(np.float32)
-    occ_mask = tf.constant(occ_mask_np[None])   # (1, 128, 128, 16) — tiled per batch below
-    print(f"  Occupancy mask: {occ_mask_np.shape}  occupied: {int(occ_mask_np.sum()):,} / {occ_mask_np.size:,} positions")
+def _resolve_normalization_constants(config, resume_from, X_train):
+    """Set diffusion_utils' global normalization constants and persist them.
 
-    # Set global normalization constants (and persist them for sampling)
-    diffusion_utils.set_data_range(X_train.min(), X_train.max())
-    print(f"  Data range: [{diffusion_utils.DATA_MIN:.6f}, {diffusion_utils.DATA_MAX:.6f}]")
+    When resuming, inherit the checkpoint's own constants rather than recomputing
+    from whatever slice of X_train this run happens to load: on the full corpus
+    with no subsetting the two agree anyway, but finetune_classes/--max-samples/
+    --split all train on a subset whose min/max can differ from the full corpus
+    the resumed weights were actually trained under — recomputing would silently
+    renormalize inputs to a range the model wasn't calibrated for.
+    """
+    resume_norm_path = (os.path.join(os.path.dirname(resume_from), 'norm_constants.json')
+                         if resume_from else None)
+    if resume_norm_path and os.path.exists(resume_norm_path):
+        diffusion_utils.load_norm_constants(resume_norm_path)
+        print(f"  Data range (inherited from resume checkpoint): "
+              f"[{diffusion_utils.DATA_MIN:.6f}, {diffusion_utils.DATA_MAX:.6f}]")
+    else:
+        diffusion_utils.set_data_range(X_train.min(), X_train.max())
+        print(f"  Data range: [{diffusion_utils.DATA_MIN:.6f}, {diffusion_utils.DATA_MAX:.6f}]")
 
     norm_path = os.path.join(config['checkpoint_dir'], 'norm_constants.json')
     os.makedirs(config['checkpoint_dir'], exist_ok=True)
     diffusion_utils.save_norm_constants(norm_path)
 
-    # Persist the partition beside the checkpoint. make_split is deterministic, so
-    # this is not needed to RECOMPUTE the split — it is there so every downstream
-    # step can ASSERT it got the same one instead of recomputing and hoping. A
-    # replica generated against a different partition would leak the test set into
-    # classifier training and the resulting number would look fine.
-    if split_indices is not None:
-        split_path = os.path.join(config['checkpoint_dir'], 'split_indices.npz')
-        np.savez(split_path, train_idx=split_indices[0], test_idx=split_indices[1],
-                 mode=split_mode, n_total=len(split_indices[0]) + len(split_indices[1]))
-        print(f"  Split indices: {split_path}")
 
-    # Create EDM2 dataset — σ sampled from log-normal each batch, preconditioning applied inline
-    print("\n🔄 Creating dataset...")
-    dataset = diffusion_utils.prepare_dataset_conditional_edm(
+def _persist_split_indices(config, split_mode, split_indices):
+    """Persist the train/test partition beside the checkpoint, if one was used.
+
+    make_split is deterministic, so this isn't needed to RECOMPUTE the split — it's
+    there so every downstream step (synthetic replica, classifier, M5) can ASSERT
+    it got the same one instead of recomputing and hoping. A replica generated
+    against a different partition would leak the test set into classifier training
+    and the resulting number would look fine.
+    """
+    if split_indices is None:
+        return
+    split_path = os.path.join(config['checkpoint_dir'], 'split_indices.npz')
+    np.savez(split_path, train_idx=split_indices[0], test_idx=split_indices[1],
+             mode=split_mode, n_total=len(split_indices[0]) + len(split_indices[1]))
+    print(f"  Split indices: {split_path}")
+
+
+def _build_edm_dataset(config, X_train, y_train, attribute_sizes):
+    """Build the EDM2 tf.data pipeline (σ sampled log-normal per batch, preconditioning inline).
+
+    X_train may be a real ndarray (subset case) or an mmap (full-corpus case,
+    see _load_training_arrays) — prepare_dataset_conditional_edm gathers
+    per-batch from whichever it is, never materializing a second full copy.
+    Caller still `del X_train`s right after this returns as good practice
+    (drops the mmap/array reference promptly), but it's no longer covering
+    for a hidden full-corpus duplicate the way it used to.
+    """
+    return diffusion_utils.prepare_dataset_conditional_edm(
         X_train,
         y_train,
         num_classes=config['num_classes'],
@@ -691,29 +795,22 @@ def train(config, resume_from=None):
         dropout_rate=config['dropout_rate'],
         shuffle=True,
         drop_remainder=True,
-        excluded_classes=config.get('excluded_classes', None),
         P_mean=config.get('P_mean', -2.0),
         P_std=config.get('P_std', 1.2),
         sigma_min=config.get('sigma_min', 0.002),
         sigma_max=config.get('sigma_max', 80.0),
         sigma_data=float(config.get('sigma_data', 0.139)),
         attribute_vocab_sizes=([v for _, v in attribute_sizes] if attribute_sizes else None),
+        uncond_rate=float(config.get('uncond_rate', 0.0)),
     )
-    # The loader holds its own host-pinned copy now, so drop ours: keeping both would
-    # sit two 7.2GB arrays in the VM's 26GB of RAM for the whole run.
-    del X_train
-    print(f"  Batch size: {config['batch_size']}")
-    print(f"  Classifier-free dropout: {config['dropout_rate']*100:.0f}%"
-          f"{' per attribute, independently' if attribute_sizes else ''}")
-    print(f"  EDM σ sampling: P_mean={config.get('P_mean')}  P_std={config.get('P_std')}  σ∈[{config.get('sigma_min')}, {config.get('sigma_max')}]")
-    if config.get('excluded_classes'):
-        print(f"  Excluded classes: {config['excluded_classes']}")
 
-    # Build model
-    print("\n🏗️  Building model...")
+
+def _build_model_and_optimizer(config):
+    """Build the U-Net, LR schedule, AdamW optimizer (+ LossScaleOptimizer under
+    mixed precision), and the EMA tracker."""
     model = build_unet(config)
     print(f"  Parameters: {model.count_params():,}")
-    
+
     # Create optimizer with learning rate schedule
     lr_schedule = get_learning_rate_schedule(
         config['learning_rate'],
@@ -734,8 +831,16 @@ def train(config, resume_from=None):
 
     # Create EMA
     ema = EMA(model, decay=config['ema_decay'])
+    return model, optimizer, lr_schedule, ema
 
-    # Diagnostic setup — probe model for activation magnitudes
+
+def _setup_diagnostics(config, model, run_id):
+    """Set up magnitude-diagnostic instrumentation: probe model, history dict, and
+    the checkpoint/history file-naming shared by every diagnostic step.
+
+    diag_ckpt_prefix is `{ckpt_dir}/{diag_prefix}{run_id}` — the common base that
+    _run_diag_step appends `_step_NNNNNN.weights.h5` to for its rolling checkpoint.
+    """
     diag_interval = config.get('diag_interval', 999_999)
     probe_model, probe_names = _build_probe_model(model)
     ckpt_dir = config['checkpoint_dir']
@@ -745,7 +850,8 @@ def train(config, resume_from=None):
         diag_prefix = 'diffusion_local_'
     else:
         diag_prefix = 'diffusion_'
-    diag_path = os.path.join(ckpt_dir, f'{diag_prefix}{run_id}_magnitudes.npz')
+    diag_ckpt_prefix = os.path.join(ckpt_dir, f'{diag_prefix}{run_id}')
+    diag_path = f'{diag_ckpt_prefix}_magnitudes.npz'
     diag_history = {
         'steps': [], 'weight_mean': {}, 'weight_max': {}, 'act_mean': {}, 'act_std': {},
         'gn_risk': {}, 'loss_scale': [], 'grad_norm': {}, 'grad_underflow': {},
@@ -753,30 +859,292 @@ def train(config, resume_from=None):
     }
     if diag_interval < 999_999:
         print(f"  Diagnostic magnitude logging every {diag_interval} steps → {diag_path}")
+    return probe_model, probe_names, diag_interval, diag_path, diag_ckpt_prefix, diag_history
+
+
+def _maybe_resume(model, ema, resume_from):
+    """Load weights/EMA shadow from a checkpoint and best-effort-parse its step number.
+
+    Returns 0 if resume_from is falsy.
+    """
+    start_step = 0
+    if not resume_from:
+        return start_step
+    print(f"\n📂 Resuming from checkpoint: {resume_from}")
+    model.load_weights(resume_from)
+
+    # Try to also restore EMA shadow (saved alongside checkpoint)
+    ema_path = resume_from.replace('.weights.h5', '.ema.npz')
+    if os.path.exists(ema_path):
+        ema.load(ema_path)
+        print(f"  Restored EMA shadow from: {ema_path}")
+    else:
+        ema.reset_shadow_from_model()
+        print("  ⚠️  No EMA shadow file found; shadow initialized from model weights.")
+
+    # Best-effort: extract numeric step from filename, else start at 0
+    try:
+        tail = resume_from.rsplit('_', 1)[-1].split('.')[0]
+        start_step = int(tail)
+    except (ValueError, IndexError):
+        start_step = 0
+    print(f"  Resuming from step {start_step}")
+    return start_step
+
+
+def _current_loss_scale(optimizer):
+    """Best-effort extraction of the optimizer's current FP16 loss scale.
+
+    TF/Keras versions differ on the attribute name for the current loss scale.
+    Try public then private names; stop at the first one that yields a float.
+    Final fallback: scale_loss(1.0) returns the scale directly and works across
+    all Keras versions (the attribute scan fails silently on Keras 3).
+
+    Returns:
+        (loss_scale, raw_ls) — loss_scale defaults to 1.0 if nothing was found;
+        raw_ls is None in that case (kept for the diagnostic print's raw value).
+    """
+    raw_ls = None
+    for _attr in ('loss_scale_factor', 'loss_scale', '_loss_scale', '_current_scale'):
+        _val = getattr(optimizer, _attr, None)
+        if _val is not None:
+            try:
+                raw_ls = float(_val)
+            except Exception:
+                pass
+            else:
+                break
+    if raw_ls is None and hasattr(optimizer, 'scale_loss'):
+        try:
+            raw_ls = float(optimizer.scale_loss(tf.constant(1.0, dtype=tf.float32)))
+        except Exception:
+            pass
+    loss_scale = raw_ls if raw_ls is not None else 1.0
+    return loss_scale, raw_ls
+
+
+def _weight_delta_stats(model, w_snapshot):
+    """Mean |w_now - w_prev| per weight-group since the last diagnostic step.
+
+    Mutates w_snapshot in place (weight.path -> last-seen float32 ndarray) so the
+    next call can diff against this step.
+    """
+    w_delta_by_group = {}
+    for w in model.trainable_weights:
+        parts = w.path.split('/')
+        group = parts[1] if len(parts) > 2 else parts[0]
+        w32 = tf.cast(w, tf.float32).numpy()
+        prev = w_snapshot.get(w.path)
+        if prev is not None:
+            w_delta_by_group.setdefault(group, []).append(float(np.mean(np.abs(w32 - prev))))
+        w_snapshot[w.path] = w32
+    return {k: float(np.mean(v)) for k, v in w_delta_by_group.items()}
+
+
+def _run_diag_step(model, optimizer, ema, probe_model, probe_names, inputs, mask_batch,
+                    true_noise, step, diag_history, w_snapshot, diag_path,
+                    diag_ckpt_prefix, prev_diag_checkpoint_path):
+    """Collect one diagnostic snapshot, append it to diag_history, save a rolling
+    diag checkpoint (deleting the previous one), and print the summary line.
+
+    Mutates diag_history and w_snapshot in place. Returns the new
+    prev_diag_checkpoint_path — the one piece of loop state here that's immutable
+    and so must be handed back to the caller explicitly.
+    """
+    w_mean, w_max, a_mean, a_std = _collect_diag_step(
+        model, probe_model, probe_names,
+        inputs['X_noisy'], inputs['timesteps'], inputs['class_labels'],
+        mask_batch,
+    )
+    diag_history['steps'].append(step)
+    for k, v in w_mean.items():
+        diag_history['weight_mean'].setdefault(k, []).append(v)
+    for k, v in w_max.items():
+        diag_history['weight_max'].setdefault(k, []).append(v)
+    for k, v in a_mean.items():
+        diag_history['act_mean'].setdefault(k, []).append(v)
+    for k, v in a_std.items():
+        diag_history['act_std'].setdefault(k, []).append(v)
+
+    # FP16 precision diagnostics — zero-overhead GN risk + one extra backward pass
+    loss_scale, raw_ls = _current_loss_scale(optimizer)
+    gn_risks = _gn_precision_risks(a_mean, a_std)
+    grad_norms, uflow_frac = _collect_grad_norms(
+        model, inputs['X_noisy'], inputs['timesteps'], inputs['class_labels'],
+        true_noise, mask_batch, loss_scale=loss_scale,
+    )
+    diag_history['loss_scale'].append(loss_scale)
+    for k, v in gn_risks.items():
+        diag_history['gn_risk'].setdefault(k, []).append(v)
+    for k, v in grad_norms.items():
+        diag_history['grad_norm'].setdefault(k, []).append(v)
+    for k, v in uflow_frac.items():
+        diag_history['grad_underflow'].setdefault(k, []).append(v)
+
+    # Weight delta: mean |w_now - w_prev| per group since last diag step
+    w_delta_mean = _weight_delta_stats(model, w_snapshot)
+    for k, v in w_delta_mean.items():
+        diag_history['weight_delta'].setdefault(k, []).append(v)
+
+    _save_diag_history(diag_history, diag_path)
+
+    # Save rolling checkpoint so a killed run still has recent weights
+    diag_ckpt = f'{diag_ckpt_prefix}_step_{step:06d}.weights.h5'
+    model.save_weights(diag_ckpt)
+    ema.save(diag_ckpt.replace('.weights.h5', '.ema.npz'))
+    if prev_diag_checkpoint_path and os.path.exists(prev_diag_checkpoint_path):
+        os.remove(prev_diag_checkpoint_path)
+        ema_prev = prev_diag_checkpoint_path.replace('.weights.h5', '.ema.npz')
+        if os.path.exists(ema_prev):
+            os.remove(ema_prev)
+
+    all_wm = list(w_mean.values())
+    all_am = list(a_mean.values()) if a_mean else [float('nan')]
+    mean_scale, frac_large = _adagn_scale_stats(model)
+    scale_str = f"  adagn_|scale|={mean_scale:.3f}  large_frac={frac_large:.2f}" if mean_scale is not None else ""
+    max_gn_risk  = max(gn_risks.values())  if gn_risks   else float('nan')
+    mean_uflow   = np.mean(list(uflow_frac.values())) if uflow_frac else float('nan')
+    wdelta_str   = f"  mean_Δ|w|={np.mean(list(w_delta_mean.values())):.2e}" if w_delta_mean else "  mean_Δ|w|=n/a"
+    print(
+        f"  [diag] mean_|w|={np.mean(all_wm):.4f}  max_|w|={max(w_max.values()):.4f}"
+        f"  mean_|act|={np.mean(all_am):.4f}{scale_str}"
+        f"  gn_risk={max_gn_risk:.3f}  loss_scale={loss_scale:.0f}(raw:{raw_ls})  grad_uflow={mean_uflow:.3f}"
+        f"{wdelta_str}  ckpt→{os.path.basename(diag_ckpt)}"
+    )
+    return diag_ckpt
+
+
+def _save_periodic_checkpoint(model, config, run_id, step, losses, lrs, prev_checkpoint_path,
+                              ema=None):
+    """Save the periodic training checkpoint plus the running history npz/plot.
+
+    By default this ROLLS: the previous intermediate checkpoint is deleted so
+    disk stays flat, which is right when intermediates are only crash
+    insurance.
+
+    With keep_periodic_checkpoints set, every checkpoint is retained AND an EMA
+    snapshot is written beside each one. That turns a single run into a
+    convergence curve, which is the only way to learn whether num_steps was
+    right: EDM training loss plateaus early (by ~step 7,500 on this
+    architecture) and says nothing about sample quality, and the cosine LR
+    decays to zero at num_steps so a finished run cannot be extended. The EMA
+    copy is the point — every evaluation gate loads the EMA weights, so raw
+    intermediates alone would not be scoreable. Costs ~150 MB per retained
+    step at this model size.
+
+    Returns the new prev_checkpoint_path.
+    """
+    keep = bool(config.get('keep_periodic_checkpoints', False))
+    checkpoint_path = os.path.join(config['checkpoint_dir'], f'diffusion_model_step_{step:06d}.weights.h5')
+    model.save_weights(checkpoint_path)
+    print(f"  💾 Saved checkpoint: {checkpoint_path}")
+
+    if keep and ema is not None:
+        # Swap in the shadow weights, write them, swap back. Same apply/restore
+        # dance the final save and the monitoring sampler use.
+        ema.apply()
+        ema_path = os.path.join(config['checkpoint_dir'],
+                                f'diffusion_model_step_{step:06d}.ema.weights.h5')
+        model.save_weights(ema_path)
+        ema.restore()
+        print(f"  💾 Saved EMA snapshot:  {ema_path}")
+
+    # Delete previous intermediate checkpoint to keep disk usage flat
+    if not keep and prev_checkpoint_path and os.path.exists(prev_checkpoint_path):
+        os.remove(prev_checkpoint_path)
+        print(f"  🗑️  Removed old checkpoint: {prev_checkpoint_path}")
+
+    # Save training history (suffixed by run_id — one file per run, overwritten each interval)
+    history_path = os.path.join(config['checkpoint_dir'], f'training_history_{run_id}.npz')
+    np.savez(history_path, losses=losses, lrs=lrs)
+
+    plot_path = os.path.join(config['checkpoint_dir'], f'training_history_{run_id}.png')
+    plot_training_history(losses, lrs, plot_path)
+
+    return checkpoint_path
+
+
+def _generate_and_save_samples(model, ema, config, step, run_id):
+    """Swap in EMA weights, generate 16 monitoring samples, save the grid, restore
+    training weights."""
+    print(f"  🎨 Generating samples...")
+    ema.apply()  # Use EMA weights for generation
+    samples = generate_samples(model, config, num_samples=16, guidance_scale=3.0)
+    save_sample_grid(samples, step, config['sample_dir'], run_id=run_id)
+    ema.restore()  # Restore training weights
+
+
+def train(config, resume_from=None):
+    """
+    Main training function.
+
+    Args:
+        config: Configuration dictionary
+        resume_from: Path to checkpoint to resume from (optional)
+    """
+    print_config(config)
+
+    run_id = datetime.now().strftime('%Y%m%d_%H%M%S')
+    print(f"  Run ID: {run_id}")
+
+    # Create directories
+    os.makedirs(config['checkpoint_dir'], exist_ok=True)
+    os.makedirs(config['sample_dir'], exist_ok=True)
+
+    _maybe_enable_mixed_precision(config)
+
+    # Load data
+    print("\n📊 Loading data...")
+    data_dir = config['data_dir']
+    feature_path = os.path.join(data_dir, config['feature_file'])
+    attribute_sizes = config.get('attributes')
+    pcfg = PreprocessingConfig(config['image_size'], config['image_size'],
+                               config['in_channels'], dataset=DEFAULT_CONFIG.dataset)
+
+    # Row selection: split_mode / finetune_classes / max_samples are three
+    # independent, composable concerns that narrow `take` in sequence — see each
+    # resolver's docstring for why.
+    split_mode = config.get('split_mode') or 'none'
+    take, split_indices = _resolve_split_take(config, pcfg, split_mode)
+    finetune_take = _resolve_finetune_take(config, resume_from, split_mode)
+    if finetune_take is not None:
+        take = finetune_take
+    take = _resolve_max_samples_take(config, take, feature_path)
+
+    X_train, y_train = _load_training_arrays(config, pcfg, feature_path, take, attribute_sizes)
+
+    # Load occupancy mask — constant across all batches
+    occ_mask_np = np.load(os.path.join(data_dir, 'pixel_occupancy_mask.npy')).astype(np.float32)
+    occ_mask = tf.constant(occ_mask_np[None])   # (1, 128, 128, 16) — tiled per batch below
+    print(f"  Occupancy mask: {occ_mask_np.shape}  occupied: {int(occ_mask_np.sum()):,} / {occ_mask_np.size:,} positions")
+
+    # Set global normalization constants (and persist them for sampling); persist the
+    # train/test split beside the checkpoint too, if one was used.
+    _resolve_normalization_constants(config, resume_from, X_train)
+    _persist_split_indices(config, split_mode, split_indices)
+
+    # Create EDM2 dataset — σ sampled from log-normal each batch, preconditioning applied inline
+    print("\n🔄 Creating dataset...")
+    dataset = _build_edm_dataset(config, X_train, y_train, attribute_sizes)
+    # The loader gathers per batch from X_train (array or mmap) and keeps its own
+    # reference, so this only drops ours promptly — see _build_edm_dataset.
+    del X_train
+    print(f"  Batch size: {config['batch_size']}")
+    print(f"  Classifier-free dropout: {config['dropout_rate']*100:.0f}%"
+          f"{' per attribute, independently' if attribute_sizes else ''}")
+    print(f"  EDM σ sampling: P_mean={config.get('P_mean')}  P_std={config.get('P_std')}  σ∈[{config.get('sigma_min')}, {config.get('sigma_max')}]")
+
+    # Build model
+    print("\n🏗️  Building model...")
+    model, optimizer, lr_schedule, ema = _build_model_and_optimizer(config)
+
+    # Diagnostic setup — probe model for activation magnitudes
+    (probe_model, probe_names, diag_interval, diag_path,
+     diag_ckpt_prefix, diag_history) = _setup_diagnostics(config, model, run_id)
 
     # Resume from checkpoint if specified
-    start_step = 0
-    if resume_from:
-        print(f"\n📂 Resuming from checkpoint: {resume_from}")
-        model.load_weights(resume_from)
+    start_step = _maybe_resume(model, ema, resume_from)
 
-        # Try to also restore EMA shadow (saved alongside checkpoint)
-        ema_path = resume_from.replace('.weights.h5', '.ema.npz')
-        if os.path.exists(ema_path):
-            ema.load(ema_path)
-            print(f"  Restored EMA shadow from: {ema_path}")
-        else:
-            ema.reset_shadow_from_model()
-            print("  ⚠️  No EMA shadow file found; shadow initialized from model weights.")
-
-        # Best-effort: extract numeric step from filename, else start at 0
-        try:
-            tail = resume_from.rsplit('_', 1)[-1].split('.')[0]
-            start_step = int(tail)
-        except (ValueError, IndexError):
-            start_step = 0
-        print(f"  Resuming from step {start_step}")
-    
     # Training loop
     print("\n🚀 Starting training...")
     print(f"  Total steps: {config['num_steps']:,}")
@@ -811,100 +1179,16 @@ def train(config, resume_from=None):
             optimizer,
             mask_batch,
         )
-        
+
         # Update EMA
         ema.update()
 
         # Magnitude diagnostics
         if step % diag_interval == 0:
-            w_mean, w_max, a_mean, a_std = _collect_diag_step(
-                model, probe_model, probe_names,
-                inputs['X_noisy'], inputs['timesteps'], inputs['class_labels'],
-                mask_batch,
-            )
-            diag_history['steps'].append(step)
-            for k, v in w_mean.items():
-                diag_history['weight_mean'].setdefault(k, []).append(v)
-            for k, v in w_max.items():
-                diag_history['weight_max'].setdefault(k, []).append(v)
-            for k, v in a_mean.items():
-                diag_history['act_mean'].setdefault(k, []).append(v)
-            for k, v in a_std.items():
-                diag_history['act_std'].setdefault(k, []).append(v)
-
-            # FP16 precision diagnostics — zero-overhead GN risk + one extra backward pass
-            # TF/Keras versions differ on the attribute name for the current loss scale.
-            # Try public then private names; stop at the first one that yields a float.
-            # Final fallback: scale_loss(1.0) returns the scale directly and works across
-            # all Keras versions (the attribute scan fails silently on Keras 3).
-            raw_ls = None
-            for _attr in ('loss_scale_factor', 'loss_scale', '_loss_scale', '_current_scale'):
-                _val = getattr(optimizer, _attr, None)
-                if _val is not None:
-                    try:
-                        raw_ls = float(_val)
-                    except Exception:
-                        pass
-                    else:
-                        break
-            if raw_ls is None and hasattr(optimizer, 'scale_loss'):
-                try:
-                    raw_ls = float(optimizer.scale_loss(tf.constant(1.0, dtype=tf.float32)))
-                except Exception:
-                    pass
-            loss_scale = raw_ls if raw_ls is not None else 1.0
-            gn_risks = _gn_precision_risks(a_mean, a_std)
-            grad_norms, uflow_frac = _collect_grad_norms(
-                model, inputs['X_noisy'], inputs['timesteps'], inputs['class_labels'],
-                true_noise, mask_batch, loss_scale=loss_scale,
-            )
-            diag_history['loss_scale'].append(loss_scale)
-            for k, v in gn_risks.items():
-                diag_history['gn_risk'].setdefault(k, []).append(v)
-            for k, v in grad_norms.items():
-                diag_history['grad_norm'].setdefault(k, []).append(v)
-            for k, v in uflow_frac.items():
-                diag_history['grad_underflow'].setdefault(k, []).append(v)
-
-            # Weight delta: mean |w_now - w_prev| per group since last diag step
-            w_delta_by_group = {}
-            for w in model.trainable_weights:
-                parts = w.path.split('/')
-                group = parts[1] if len(parts) > 2 else parts[0]
-                w32 = tf.cast(w, tf.float32).numpy()
-                prev = w_snapshot.get(w.path)
-                if prev is not None:
-                    w_delta_by_group.setdefault(group, []).append(float(np.mean(np.abs(w32 - prev))))
-                w_snapshot[w.path] = w32
-            w_delta_mean = {k: float(np.mean(v)) for k, v in w_delta_by_group.items()}
-            for k, v in w_delta_mean.items():
-                diag_history['weight_delta'].setdefault(k, []).append(v)
-
-            _save_diag_history(diag_history, diag_path)
-
-            # Save rolling checkpoint so a killed run still has recent weights
-            diag_ckpt = os.path.join(ckpt_dir, f'{diag_prefix}{run_id}_step_{step:06d}.weights.h5')
-            model.save_weights(diag_ckpt)
-            ema.save(diag_ckpt.replace('.weights.h5', '.ema.npz'))
-            if prev_diag_checkpoint_path and os.path.exists(prev_diag_checkpoint_path):
-                os.remove(prev_diag_checkpoint_path)
-                ema_prev = prev_diag_checkpoint_path.replace('.weights.h5', '.ema.npz')
-                if os.path.exists(ema_prev):
-                    os.remove(ema_prev)
-            prev_diag_checkpoint_path = diag_ckpt
-
-            all_wm = list(w_mean.values())
-            all_am = list(a_mean.values()) if a_mean else [float('nan')]
-            mean_scale, frac_large = _adagn_scale_stats(model)
-            scale_str = f"  adagn_|scale|={mean_scale:.3f}  large_frac={frac_large:.2f}" if mean_scale is not None else ""
-            max_gn_risk  = max(gn_risks.values())  if gn_risks   else float('nan')
-            mean_uflow   = np.mean(list(uflow_frac.values())) if uflow_frac else float('nan')
-            wdelta_str   = f"  mean_Δ|w|={np.mean(list(w_delta_mean.values())):.2e}" if w_delta_mean else "  mean_Δ|w|=n/a"
-            print(
-                f"  [diag] mean_|w|={np.mean(all_wm):.4f}  max_|w|={max(w_max.values()):.4f}"
-                f"  mean_|act|={np.mean(all_am):.4f}{scale_str}"
-                f"  gn_risk={max_gn_risk:.3f}  loss_scale={loss_scale:.0f}(raw:{raw_ls})  grad_uflow={mean_uflow:.3f}"
-                f"{wdelta_str}  ckpt→{os.path.basename(diag_ckpt)}"
+            prev_diag_checkpoint_path = _run_diag_step(
+                model, optimizer, ema, probe_model, probe_names, inputs, mask_batch,
+                true_noise, step, diag_history, w_snapshot, diag_path,
+                diag_ckpt_prefix, prev_diag_checkpoint_path,
             )
 
         # Track metrics
@@ -916,47 +1200,30 @@ def train(config, resume_from=None):
         # Logging
         if step % config['log_interval'] == 0:
             print(f"Step {step:6d}/{config['num_steps']:6d} | Loss: {loss:.6f} | LR: {lrs[-1]:.6f}")
-        
+
         # Save checkpoint
         if step % config['save_interval'] == 0:
-            checkpoint_path = os.path.join(config['checkpoint_dir'], f'diffusion_model_step_{step:06d}.weights.h5')
-            model.save_weights(checkpoint_path)
-            print(f"  💾 Saved checkpoint: {checkpoint_path}")
+            prev_checkpoint_path = _save_periodic_checkpoint(
+                model, config, run_id, step, losses, lrs, prev_checkpoint_path, ema,
+            )
 
-            # Delete previous intermediate checkpoint to keep disk usage flat
-            if prev_checkpoint_path and os.path.exists(prev_checkpoint_path):
-                os.remove(prev_checkpoint_path)
-                print(f"  🗑️  Removed old checkpoint: {prev_checkpoint_path}")
-            prev_checkpoint_path = checkpoint_path
-
-            # Save training history (suffixed by run_id — one file per run, overwritten each interval)
-            history_path = os.path.join(config['checkpoint_dir'], f'training_history_{run_id}.npz')
-            np.savez(history_path, losses=losses, lrs=lrs)
-
-            plot_path = os.path.join(config['checkpoint_dir'], f'training_history_{run_id}.png')
-            plot_training_history(losses, lrs, plot_path)
-        
         # Generate samples
         if step % config['sample_interval'] == 0:
-            print(f"  🎨 Generating samples...")
-            ema.apply()  # Use EMA weights for generation
-            samples = generate_samples(model, config, num_samples=16, guidance_scale=3.0)
-            save_sample_grid(samples, step, config['sample_dir'], run_id=run_id)
-            ema.restore()  # Restore training weights
-    
+            _generate_and_save_samples(model, ema, config, step, run_id)
+
     # Final save
     print("\n✅ Training complete!")
     final_checkpoint = os.path.join(config['checkpoint_dir'], 'diffusion_model_final.weights.h5')
     model.save_weights(final_checkpoint)
     print(f"  💾 Saved final checkpoint: {final_checkpoint}")
-    
+
     # Save EMA weights (apply shadow → model, save, restore training weights)
     ema.apply()
     ema_checkpoint = os.path.join(config['checkpoint_dir'], 'diffusion_model_ema.weights.h5')
     model.save_weights(ema_checkpoint)
     ema.restore()
     print(f"  💾 Saved EMA checkpoint: {ema_checkpoint}")
-    
+
     # Final training history
     history_path = os.path.join(config['checkpoint_dir'], 'training_history.npz')
     np.savez(history_path, losses=losses, lrs=lrs)
@@ -968,7 +1235,7 @@ def train(config, resume_from=None):
     if diag_history['steps']:
         _save_diag_history(diag_history, diag_path)
         print(f"  📊 Saved magnitude history: {diag_path}")
-    
+
     print(f"\n📈 Final loss: {losses[-1]:.6f}")
     print(f"📈 Average loss (last 1000 steps): {np.mean(losses[-1000:]):.6f}")
 
@@ -987,14 +1254,19 @@ Examples:
 
   # Resume from checkpoint
   python diffusion_train.py --mode local --resume output/diffusion/local/checkpoints/diffusion_model_step_010000.weights.h5
+
+  # Fine-tune a diagnostic checkpoint on the 4 formerly-excluded GTEx classes
+  python diffusion_train.py --mode finetune_excluded --resume output/diffusion/diagnostic/checkpoints/diffusion_model_ema.weights.h5
         """
     )
     parser.add_argument(
         '--mode',
         type=str,
-        choices=['local', 'diagnostic'],
+        choices=['local', 'diagnostic', 'finetune_excluded'],
         default='local',
-        help='Training mode: local (Mac, sanity checks) or diagnostic (A100, actual remote runs)'
+        help='Training mode: local (Mac, sanity checks), diagnostic (A100/T4, actual remote '
+             'runs), or finetune_excluded (GTEx-only: continue a diagnostic checkpoint on the '
+             '4 classes that were excluded from its training run)'
     )
     parser.add_argument(
         '--resume',
@@ -1026,6 +1298,16 @@ Examples:
              "existing behaviour of training on every sample."
     )
     parser.add_argument(
+        '--monitor-attribute',
+        type=str,
+        default=None,
+        help="Which factorized attribute the periodic monitoring grid sweeps "
+             "(default: the first, i.e. tissue). Every other attribute is nulled, so "
+             "the grid shows whether THAT table has learned anything. 'sex' is the "
+             "most diagnostic choice on the RNAseqDB corpus: it is the one covariate "
+             "whose conditioning either visibly works or visibly does not."
+    )
+    parser.add_argument(
         '--scratch-dir',
         type=str,
         default=None,
@@ -1042,9 +1324,10 @@ Examples:
     if args.steps:
         config['num_steps'] = args.steps
     config['split_mode'] = args.split
+    config['monitor_attribute'] = args.monitor_attribute
     if args.scratch_dir:
         config['checkpoint_dir'] = os.path.join(args.scratch_dir, 'checkpoints')
         config['sample_dir'] = os.path.join(args.scratch_dir, 'samples')
-    
+
     # Train
     train(config, resume_from=args.resume)

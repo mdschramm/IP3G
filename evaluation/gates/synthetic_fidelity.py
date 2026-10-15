@@ -37,11 +37,11 @@ WHY THE SPLIT COMES FROM classifer.training_data
     reference paper's procedure and is the default here for that reason.
 
 USAGE
-    RUN_DATASET=rnaseqdb python -m evaluation.synthetic_fidelity \
+    RUN_DATASET=rnaseqdb python -m evaluation.gates.synthetic_fidelity \
         --checkpoint output/diffusion/local/rnaseqdb/checkpoints/diffusion_model_ema.weights.h5
 
     # bounded local sanity check
-    RUN_DATASET=rnaseqdb python -m evaluation.synthetic_fidelity --checkpoint ... \
+    RUN_DATASET=rnaseqdb python -m evaluation.gates.synthetic_fidelity --checkpoint ... \
         --max-samples 64 --max-genes 2000 --num-steps 4 --skip-bound
 """
 
@@ -103,6 +103,9 @@ def main():
                         "is the expensive step and scales linearly with this.")
     p.add_argument("--max-genes", type=int, default=None,
                    help="subsample genes for the gamma metrics (cost is quadratic)")
+    p.add_argument("--attributes", default="tissue,condition",
+                       help="Label columns to compute TSTR for. Columns absent "
+                            "from labels.csv are skipped.")
     p.add_argument("--skip-tstr", action="store_true")
     p.add_argument("--skip-bound", action="store_true")
     p.add_argument("--tstr-max-iter", type=int, default=300)
@@ -192,7 +195,7 @@ def main():
         from sklearn.model_selection import train_test_split
         labels = frame.iloc[test_idx]
         print(f"\n[5] TSTR — train on synthetic, test on real (MLP 64x64, 5 runs)")
-        for attr in ("tissue", "condition"):
+        for attr in args.attributes.split(","):
             if attr not in labels.columns:
                 continue
             y = pd.factorize(labels[attr], sort=True)[0]

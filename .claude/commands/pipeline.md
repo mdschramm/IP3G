@@ -85,7 +85,7 @@ Steps:
      `--split donor` when you want the donor-leak-free number alongside it.
    - `fidelity`: the M3.5 encoding gate. CPU-bound and finishes in minutes, so run it in the
      foreground rather than detached:
-     `source gcloud_helpers && RUN_DATASET=<dataset> run_remote_fg "evaluation/roundtrip_fidelity.py"`
+     `source gcloud_helpers && RUN_DATASET=<dataset> run_remote_fg "evaluation/gates/roundtrip_fidelity.py"`
      Skip steps 7-8 for this one — there are no training logs to tail; report the gate table
      directly. Results land in `output/evaluation/<dataset>/`.
    - `synthetic`: the M6 TSTR comparison against Viñas et al. §5.2.2. rnaseqdb only. This is
@@ -97,7 +97,7 @@ Steps:
      1. Train (if not already done), detached, then wait for it:
         `RUN_DATASET=rnaseqdb run_remote "diffusion/diffusion_train.py --mode diagnostic --split vinas"`
      2. Pick the guidance scale on a subset — four short foreground runs, ~512 samples each:
-        `RUN_DATASET=rnaseqdb run_remote_fg "evaluation/synthetic_fidelity.py --checkpoint <ema> --mode diagnostic --max-samples 512 --guidance-scale <w>"`
+        `RUN_DATASET=rnaseqdb run_remote_fg "evaluation/gates/synthetic_fidelity.py --checkpoint <ema> --mode diagnostic --max-samples 512 --guidance-scale <w>"`
         for w in 1.0 2.0 3.0 5.0, and take the best gamma S_dist against the M3.5 ceiling.
      3. Generate the replica at the winning w, detached — this is hours, not minutes:
         `RUN_DATASET=rnaseqdb run_remote "diffusion/generate_synthetic_replica.py --checkpoint <ema> --mode diagnostic --guidance-scale <w>"`
@@ -106,7 +106,7 @@ Steps:
      4. Four classifier runs, each a few minutes, `--runs 5`:
         `RUN_DATASET=rnaseqdb run_remote_fg "classifer/ClassiferSmall.py --split vinas --attribute {tissue,condition} --runs 5 --out-suffix {real,synth}_{tissue,condition} [--synthetic-dir output/diffusion/diagnostic/rnaseqdb/synthetic_w<w>]"`
         The two real-trained runs omit `--synthetic-dir`; the two synthetic-trained runs pass it.
-     5. Report: `RUN_DATASET=rnaseqdb run_remote_fg "evaluation/tstr_report.py"`, then relay the
+     5. Report: `RUN_DATASET=rnaseqdb run_remote_fg "evaluation/gates/tstr_report.py"`, then relay the
         table. `/sync classifier` and `/sync eval` bring the JSONs down (small).
 
    Aside from the classifier's two variants, script paths do not change per dataset — only the

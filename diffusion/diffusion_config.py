@@ -11,6 +11,8 @@ import json
 import math
 import os
 
+import numpy as np
+
 from preprocessing.artifact_paths import DEFAULT_CONFIG, GTEX_DATASET
 
 # Local configuration - Mac M2, 16GB RAM (architectural sanity check, ~2-3 hours)
@@ -25,7 +27,6 @@ CONFIG_LOCAL = {
     'dropout': 0.1,
     'embedding_dim': 256,                 # Time + class embeddings
     'num_classes': 54,                    # GTEx tissue/disease classes
-    'excluded_classes': [6, 24, 25, 31],  # Classes with <10 samples — too few for CFG
     'use_sparse_attention': False,
     'sparse_top_k_frac': 0.5,
     'res_balance': 0.3,                   # mp_sum weight: (1-t)*skip + t*residual; 0.3 → 70/30 (EDM2 default)
@@ -83,7 +84,6 @@ CONFIG_DIAGNOSTIC = {
     'dropout': 0.1,
     'embedding_dim': 256,
     'num_classes': 54,
-    'excluded_classes': [6, 24, 25, 31],
     'use_sparse_attention': False,
     'sparse_top_k_frac': 0.5,
     'res_balance': 0.3,
@@ -93,7 +93,14 @@ CONFIG_DIAGNOSTIC = {
     'learning_rate': 3e-4,
     'lr_schedule': 'cosine',
     'num_steps': 30_000,
-    'save_interval': 999_999,            # Only the final save fires
+    'keep_periodic_checkpoints': True,   # retain each one + an EMA snapshot
+    'save_interval': 5_000,              # Intermediate checkpoints so a single run
+                                        # yields a convergence curve: EDM training loss
+                                        # plateaus by ~step 7.5k and says nothing about
+                                        # sample quality, so the only way to know whether
+                                        # num_steps is right is to run M5 against each.
+                                        # Cosine LR decays to 0 at num_steps, so a run
+                                        # cannot be extended after the fact.
     'sample_interval': 2_000,
     'log_interval': 100,
     'diag_interval': 500,
@@ -127,6 +134,38 @@ CONFIG_DIAGNOSTIC = {
     'sample_dir': 'output/diffusion/diagnostic/samples',
 }
 
+# Fine-tune the diagnostic checkpoint on the 4 GTEx classes that were previously
+# excluded from training entirely (n<10 samples each: Bladder, Cervix-Ecto/
+# Endocervix, Fallopian Tube). Architecture is spread from CONFIG_DIAGNOSTIC
+# verbatim — it MUST match exactly, since this mode only ever runs with --resume
+# pointed at a diagnostic-trained checkpoint, and a shape mismatch would fail to
+# load. Only the training-loop and data-selection keys differ:
+#   - learning_rate is 10x lower than the base run: nudge the 4 new classes'
+#     embeddings without overwriting what the other 50 already learned.
+#   - finetune_classes/rehearsal_per_class/target_oversample together define a
+#     small, class-balanced training pool (see diffusion_train.py): the 4 target
+#     classes repeated `target_oversample` times each, plus `rehearsal_per_class`
+#     real samples from every other class so the shared backbone keeps seeing the
+#     full distribution instead of drifting toward memorizing ~24 images.
+CONFIG_FINETUNE_EXCLUDED = {
+    **CONFIG_DIAGNOSTIC,
+    'batch_size': 32,
+    'learning_rate': 3e-5,
+    'lr_schedule': 'flat',
+    'num_steps': 3_000,
+    'save_interval': 999_999,
+    'sample_interval': 500,
+    'log_interval': 50,
+    'diag_interval': 250,
+    'ema_decay': 0.99,                    # faster-adapting EMA for a short run (see CONFIG_LOCAL)
+    'warmup_steps': 100,
+    'checkpoint_dir': 'output/diffusion/finetune_excluded/checkpoints',
+    'sample_dir': 'output/diffusion/finetune_excluded/samples',
+    'finetune_classes': [6, 24, 25, 31],
+    'rehearsal_per_class': 15,
+    'target_oversample': 20,
+}
+
 
 # Order is load-bearing: column a of class_labels indexes embedding table a, so
 # this tuple defines the contract between the dataset, the model and the sampler.
@@ -141,7 +180,27 @@ CONFIG_DIAGNOSTIC = {
 # Note that `subtype` carries a real "none" code AND a null token, and they mean
 # different things: "none" asserts the sample is a normal with no TCGA code, the
 # null token asserts nothing at all about subtype.
-FACTORIZED_ATTRIBUTES = ('tissue', 'condition', 'subtype', 'source')
+#
+# sex/age/stage/grade are donor-level covariates joined from external clinical
+# tables (preprocessing/covariate_join.py), not derived from filenames like the
+# first four. Each carries real `unknown` and/or `not_applicable` vocabulary
+# values that are distinct from the null token: `not_applicable` asserts a GTEx
+# sample has no tumor stage, the null token asserts nothing about stage at all.
+#
+# APPEND ONLY. Inserting an attribute would rebind every existing checkpoint's
+# embedding tables to the wrong vocabulary, silently.
+FACTORIZED_ATTRIBUTES = ('tissue', 'condition', 'subtype', 'source',
+                         'sex', 'age', 'stage', 'grade')
+
+# Datasets that need the factorized multi-attribute conditioning overlay
+# (_factorized_overlay). Keyed by name, not by "!= GTEX_DATASET" — a corpus can be
+# non-GTEx and still be flat/single-softmax shaped like GTEx (TCGA: one
+# classification target, `_primary_disease`, not several factorized attributes; see
+# CLAUDE.md's "TCGA Support" section). get_config() below routes anything non-GTEx
+# and not in this set through _flat_dataset_overlay instead, which keeps the GTEx
+# label contract (class_labels is [B], not [B, A]) and only fixes the
+# corpus-specific parts: measured num_classes, measured sigma_data, and output dirs.
+FACTORIZED_DATASETS = {"rnaseqdb"}
 
 
 def _factorized_overlay(config):
@@ -167,7 +226,6 @@ def _factorized_overlay(config):
     # indexing a 54-class GTEx vocabulary that does not exist here.
     config['num_classes'] = len(vocab['tissue'])
     config['label_file'] = None                 # labels come from y_<attr>.npy, stacked
-    config['excluded_classes'] = []             # every RNAseqDB class is retained
 
     # sigma_data is a MEASURED property of the corpus, not a hyperparameter. Using
     # the GTEx 0.1709 here would mis-set the entire EDM2 preconditioning schedule.
@@ -176,6 +234,59 @@ def _factorized_overlay(config):
         with open(sigma_path) as fh:
             config['sigma_data'] = float(json.load(fh)['occupied'])
     config['P_mean'] = math.log(config['sigma_data'])
+
+    # Nest under the existing dirs so the GCS mounts and rsyncs pick it up unchanged.
+    for key in ('checkpoint_dir', 'sample_dir'):
+        head, tail = os.path.split(config[key])
+        config[key] = os.path.join(head, DEFAULT_CONFIG.dataset, tail)
+    config['data_dir'] = DEFAULT_CONFIG.artifact_dir
+
+    # Draw the fully-unconditional row explicitly. Independent per-attribute
+    # dropout alone reaches it with probability dropout_rate^A, and -- more to
+    # the point -- barely visits its NEIGHBOURHOOD either: rows with at least
+    # A-1 of A attributes nulled occur 3.7e-3 of the time at A=4 but 7.3e-7 at
+    # A=8, i.e. ~3,550 vs ~0.7 occurrences across a 30k x 32 run. That row is
+    # plain CFG's negative side, so at A=8 it can no longer be left to
+    # generalization across masks the way it could at A=4.
+    #
+    # 0.05 rather than 0.10: the effective per-attribute null rate is
+    # uncond_rate + (1 - uncond_rate) * dropout_rate, so 0.05 yields 0.145 --
+    # within apply_factorized_dropout's own 0.15 default and close enough to
+    # the A=4 run's 0.10 to keep the two runs comparable. 0.10 would push it to
+    # 0.19, weakening conditioning for no further benefit (0.05 already gives
+    # ~48,000 all-null rows per run).
+    config['uncond_rate'] = 0.05
+    return config
+
+
+def _flat_dataset_overlay(config):
+    """Adjust a GTEx config for a non-GTEx corpus that is still flat/single-softmax
+    shaped (currently: TCGA) — same label contract as GTEx (one `y_primary_disease_or_
+    tissue.npy`, class_labels is [B]), just a different corpus. Unlike
+    _factorized_overlay, `attributes`/`label_file` are untouched; only the
+    corpus-specific numbers (class count, measured sigma_data) and output dirs change.
+    """
+    # num_classes=54 in CONFIG_LOCAL/CONFIG_DIAGNOSTIC is a GTEx class-count literal.
+    # A different flat corpus has a different class count (TCGA: 33 cancer types + 1
+    # NA = 34) — read it back from the labels prepare_training_data.py actually wrote,
+    # rather than assume 54 applies and silently build a wrong-shaped Embedding layer.
+    label_path = os.path.join(DEFAULT_CONFIG.artifact_dir, config['label_file'])
+    if not os.path.exists(label_path):
+        raise FileNotFoundError(
+            f"RUN_DATASET={DEFAULT_CONFIG.dataset} needs {label_path}.\n"
+            f"Build it first:  RUN_DATASET={DEFAULT_CONFIG.dataset} python -m "
+            "preprocessing.prepare_training_data"
+        )
+    config['num_classes'] = int(np.load(label_path).shape[1])
+
+    # sigma_data is a MEASURED property of the corpus, not a hyperparameter — same
+    # reasoning as _factorized_overlay. The GTEx value (0.1709) would mis-set the
+    # EDM2 preconditioning schedule for a corpus with a different pixel-value spread.
+    sigma_path = os.path.join(DEFAULT_CONFIG.artifact_dir, 'sigma_data.json')
+    if os.path.exists(sigma_path):
+        with open(sigma_path) as fh:
+            config['sigma_data'] = float(json.load(fh)['occupied'])
+        config['P_mean'] = math.log(config['sigma_data'])
 
     # Nest under the existing dirs so the GCS mounts and rsyncs pick it up unchanged.
     for key in ('checkpoint_dir', 'sample_dir'):
@@ -195,11 +306,21 @@ def get_config(mode='local'):
         config = CONFIG_LOCAL.copy()
     elif mode == 'diagnostic':
         config = CONFIG_DIAGNOSTIC.copy()
+    elif mode == 'finetune_excluded':
+        if DEFAULT_CONFIG.dataset != GTEX_DATASET:
+            raise ValueError(
+                f"finetune_excluded is a GTEx-only concept — RUN_DATASET="
+                f"{DEFAULT_CONFIG.dataset!r} never excluded any classes from its flat "
+                "preprocessing, so there is nothing to fine-tune back in."
+            )
+        return CONFIG_FINETUNE_EXCLUDED.copy()
     else:
-        raise ValueError(f"Unknown mode: {mode}. Use 'local' or 'diagnostic'.")
+        raise ValueError(f"Unknown mode: {mode}. Use 'local', 'diagnostic', or 'finetune_excluded'.")
 
-    if DEFAULT_CONFIG.dataset != GTEX_DATASET:
+    if DEFAULT_CONFIG.dataset in FACTORIZED_DATASETS:
         config = _factorized_overlay(config)
+    elif DEFAULT_CONFIG.dataset != GTEX_DATASET:
+        config = _flat_dataset_overlay(config)
     return config
 
 

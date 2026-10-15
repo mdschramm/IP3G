@@ -8,7 +8,6 @@ import matplotlib.pyplot as plt
 import tensorflow as tf
 import numpy as np
 import os
-from preprocessing.filter_utils import filter_classes
 from preprocessing.artifact_paths import DEFAULT_CONFIG, model_output_dir
 # import imageio
 # import datetime
@@ -21,8 +20,6 @@ IMAGE_SIZE = DEFAULT_CONFIG.width
 EPOCHS = 1000
 D_STEPS = 5  # discriminator gradient updates per generator update
 RUN_MODE = os.environ.get("RUN_MODE", "local")
-
-EXCLUDED_CLASSES = [6, 24, 25, 31]
 
 PREPROCESSING_DIR = DEFAULT_CONFIG.artifact_dir
 DATA_DIR = model_output_dir("gan")
@@ -37,7 +34,6 @@ def initialize_dataset():
     LABEL_FILE = f"{PREPROCESSING_DIR}/y_primary_disease_or_tissue.npy"
     x_train = np.load(DATA_FILE)
     y_train = np.load(LABEL_FILE).astype("float32")
-    x_train, _ = filter_classes(x_train, y_train, EXCLUDED_CLASSES)
 
     # -1 to 1 normalization
     x_train = x_train * 2.0 - 1.0

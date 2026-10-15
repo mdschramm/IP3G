@@ -281,7 +281,11 @@ Reference: Zhai et al. 2022, "Scaling ViT to 22B Parameters."
 | EMA decay | 0.9995 | 0.99 |
 | Mixed precision | FP16 + LossScaleOptimizer | FP16 + LossScaleOptimizer — deliberately kept on (not disabled) so Metal-specific FP16 issues surface locally before they cost A100 hours |
 | CFG dropout | 10% | 10% |
-| Excluded classes | [6, 24, 25, 31] (< 10 samples) | same |
+
+All 54 GTEx classes are trained, including the 4 with <10 samples (Bladder, Cervix–Ecto/
+Endocervix, Fallopian Tube) that an earlier version of this pipeline excluded outright. A
+separate `finetune_excluded` mode (below) exists to continue a checkpoint trained before this
+change specifically on those 4 classes, without a full retrain.
 
 There is no separate "remote" config — `diagnostic` (full remote architecture, bounded step count) is what actually
 runs on the A100; a `CONFIG_REMOTE` with an open-ended 500k-step schedule existed at one point but was unused/stale
@@ -297,6 +301,23 @@ swapped in for sample generation intervals and restored afterwards.
 - Per-group gradient L2 norm and FP16 underflow fraction
 - Loss scale value (from LossScaleOptimizer)
 - AdaGN scale_raw magnitude (healthy ≈ 0; growing past 2 warrants attention)
+
+### 5.1 `finetune_excluded` — teaching an existing checkpoint the 4 dropped classes
+
+`CONFIG_FINETUNE_EXCLUDED` (spread from `CONFIG_DIAGNOSTIC`, so the architecture matches exactly)
+continues a diagnostic checkpoint at `learning_rate=3e-5` (10x lower than the base run) for
+3,000 steps, on a small class-balanced pool rather than the full corpus: every sample from the
+4 target classes repeated `target_oversample=20` times, plus `rehearsal_per_class=15` real
+samples from every one of the other 50 classes. The oversample gives the 4 new classes real
+gradient signal; the rehearsal keeps the shared U-Net backbone seeing the full distribution
+instead of drifting toward memorizing ~24 images. Requires `--resume <checkpoint>` — the mode
+raises if it isn't given, since fine-tuning from random init defeats the point. GTEx-only:
+RNAseqDB never excluded any classes, so `get_config('finetune_excluded')` raises there too.
+
+With only 4-9 real examples per target class, treat generalization claims for these classes
+skeptically — `evaluation/diagnostics/diffusion_sample_fidelity_analysis.py --mode memorization` (nearest-
+neighbor distance to the real training set) is the check that actually answers whether the
+model learned the class or just memorized its handful of examples.
 
 ---
 
@@ -331,6 +352,10 @@ occupancy pattern used in training: `x = x * occupancy_mask` (`sample_edm_batch`
 trajectory rather than relying on the network to learn them from noise at every step. If
 no mask is supplied, sampling falls back to a dense all-ones mask (backward-compatible
 with single-channel, unmasked checkpoints).
+
+Note the scope: this forces zeros only at pixel-channels holding **no gene**. It says
+nothing about genes that are simply *unexpressed* in a sample — those are ordinary
+low-value predictions, and the model under-produces them (§9).
 
 ### Per-step denoiser (`_denoise`)
 
@@ -379,6 +404,28 @@ D = c_skip · x  +  c_out · F_cfg
 Applying CFG to F_θ (not to D directly) is consistent with training and avoids
 amplifying the guidance signal through the c_out scaling factor.
 
+### Guidance scale is not a universal constant
+
+The optimal guidance scale `w` differs between this repo's two corpora and does not transfer —
+confirmed empirically, not assumed. GTEx (`diffusion_config.py`'s flat `num_classes=54`
+conditioning path) uses `w=3.0`; RNAseqDB (the factorized multi-attribute path, §2's
+`class_labels: [B, A]` case) uses `w=1.0`, found via a guidance sweep on γ-distributional and
+TSTR metrics (see `CLAUDE.md`'s M5 milestone). Applying RNAseqDB's `w=1.0` to the GTEx model
+*regresses* mean Axis-2 fidelity from 88.3%/95.4% (all 54 classes / the 50 originally-trained
+classes) to 77.9%/84.1% — every one of the 50 trained tissues scored the same or worse, with the
+largest drops concentrated in GTEx's closely-related tissue clusters: all ~10 separately-labeled
+brain regions and the colon/esophagus subtypes. E.g. Brain–Cerebellum 85%→34%,
+Esophagus–Muscularis 90%→39%, Brain–Frontal Cortex (BA9) 85%→35%, Brain–Cortex 85%→37%.
+
+Likely mechanism: GTEx's flat 54-way softmax packs many biologically similar sub-tissue classes
+close together in the learned representation (ten separate brain regions alone) and needs more
+CFG sharpening to keep them separable at generation time. RNAseqDB's factorized conditioning
+partitions tissue far more coarsely (15 tissues) and never had that separability pressure, so a
+lower `w` there recovers sample diversity without a fidelity cost. **Takeaway for any future
+corpus or conditioning scheme**: re-run a guidance sweep rather than reusing a value tuned
+elsewhere — the effect direction (higher `w` helping vs. hurting) can flip entirely between
+conditioning schemes, not just its magnitude.
+
 ---
 
 ## 7. Key Differences from the Original Papers
@@ -408,7 +455,7 @@ amplifying the guidance signal through the c_out scaling factor.
 | Network scale | Hundreds of channels; very deep | channels=[32,64,128,256]; 3 ResNet blocks per level |
 | Weight normalisation | Per-filter unit-norm, Config D, ε=1e-4 | Same (MPConv2D/MPLinear) |
 | Logvar head | MPFourier → MPLinear scalar | Same design; branch isolation from spatial features is explicit |
-| Sparse attention | Not present | SparseSelfAttention (top-k multiplicative gating) available for sparse gene-expression pixels |
+| Sparse attention | Not present | Abandoned — `SparseSelfAttention` (top-k multiplicative gating) is still present in `diffusion_model.py` but `use_sparse_attention` is `False` in every config; plain `SelfAttention` is what actually runs |
 | Unconditional token | Mapped null label | Class index 54 (= num_classes) |
 | EMA | β=0.9999 | Same; shadow weights in float32 to avoid fp16 underflow of (1−β) = 1e-4 |
 | CFG forward pass | Separate cond/uncond calls | Single concatenated 2N batch; halves kernel launches |
@@ -424,6 +471,10 @@ layer's `call()`, which the installed Keras 3.10 rejects under the Functional AP
 now `keras.ops.cast`, `diffusion_model.py:644,720`). Per the commit history, the masked
 architecture has never completed a validated training run. Items below that assume a
 working baseline are sequenced after that prerequisite, not before it.
+
+A separate open item — the synthetic dropout-rate deficit measured in M6b — is written up
+in **§9** rather than as a numbered step here, because it is a mechanism plus an
+undecided option space rather than a single action.
 
 ### Do first
 
@@ -444,11 +495,14 @@ contained, low-risk, and a direct payoff for a project that resumes/restarts tra
 frequently (see commit history).
 
 **2. Class-frequency-weighted CFG dropout** *(training)*
-`excluded_classes: [6, 24, 25, 31]` only removes the n<10 tail; classes with n=28–60
-(e.g. class 34, n=28) remain in training under a flat 10% unconditional dropout rate,
-which may be too aggressive for them specifically. A per-class rate proportional to
-1/√n would protect rare-class CFG signal without touching common classes. Cheap,
-well-scoped, and directly testable once a baseline run exists to compare against.
+Now that no class is excluded, the smallest classes have as few as 4 samples, and they —
+along with the n=28–60 tail (e.g. class 34, n=28) — train under the same flat 10%
+unconditional dropout rate as classes with hundreds of samples, which may be far too
+aggressive for them specifically. A per-class rate proportional to 1/√n would protect
+rare-class CFG signal without touching common classes. Cheap, well-scoped, and directly
+testable once a baseline run exists to compare against — more urgent now than when this
+item was first written, since the n<10 tail used to be excluded entirely and now trains
+under this same flat rate.
 
 ### Tier 2 — real value, sequence after a validated baseline
 
@@ -511,3 +565,223 @@ contribution on this dataset specifically. Useful for a writeup, not for enginee
 decisions — the documented instability incidents (§4) already constitute strong evidence
 MP matters; a controlled ablation is confirmatory, not decision-blocking, and costs a
 full retrain to run.
+
+---
+
+## 9. Dropout-Rate Fidelity — the Exact-Zero Deficit
+
+*Sources: `diffusion_edm_sample.py:162` (the clip), `diffusion_utils.py:edm_sigma_schedule`,
+`preprocessing/gene_vector_reconstruction.py:reconstruct_gene_vectors`,
+`evaluation/gates/decoded_tstr.py:distribution_report`*
+
+**Status: open, undecided.** This section records a measured discrepancy, the mechanism
+behind it, and the options for addressing it. No option has been chosen, and none is
+recommended here — the tradeoffs differ enough that the choice depends on what the
+synthetic vectors are eventually used for (see "Scope" below).
+
+### The observation
+
+M6b (`evaluation/gates/decoded_tstr.py`, rnaseqdb, 6,860-sample replica at w = 1.0) decodes the
+synthetic images back to gene vectors and compares them against the real gene matrix:
+
+| Statistic | Synthetic | Real | |
+|---|---|---|---|
+| **exact zeros** | **3.173%** | **6.544%** | ← the discrepancy |
+| per-gene mean, Pearson | 0.999817 | | |
+| per-gene std, Pearson | 0.979320 | | |
+| below real per-gene min | 0.0052% | | |
+| above real per-gene max | 0.0422% | | |
+| non-finite | 0.0000% | | |
+| global mean | 6.8473 | 6.8398 | |
+| mean row sum | 124,305 | 124,170 | |
+
+Every other distributional check passes. The generator emits roughly **half** the exact
+zeros the data has (3.173 / 6.544 = 48.5%), and deposits small positive values instead.
+
+### It is not the occupancy mask
+
+The natural first guess is that §6's sampling-time masking is failing. It is not, and it
+cannot be: the occupancy mask forces structural zeros at pixel-channels holding **no
+gene**, while `gene_pixel_channel` only ever indexes gene-*occupied* positions. Decode
+never reads a masked slot, so mask-forced zeros cannot appear in this statistic at all.
+The deficit is in **biological** zeros — genes genuinely not expressed in a sample.
+
+### Mechanism
+
+Decode is purely multiplicative — `gene_vectors = pixel_vals * channel_scales[ch]`, no
+clip and no offset — so a decoded gene is exactly zero **iff its pixel-channel value is
+exactly zero**. That relocates the question entirely to the sampler.
+
+`edm_sigma_schedule` appends 0, so the final iteration takes the `σ_next == 0` branch
+(§6). With `d_i = (x − D(x, σ_min))/σ_min`, the Euler step collapses to:
+
+```
+x_final = x + (0 − σ_min)·d_i = D(x, σ_min)
+```
+
+The sampler output *is* the denoiser's prediction — a neural network's continuous output.
+The probability it equals exactly 0.0 is zero. Therefore:
+
+> **Every exact zero in the synthetic data is a clipped negative prediction.**
+> `tf.clip_by_value(x, 0.0, 1.0)` at `diffusion_edm_sample.py:162` is the only operation
+> in the entire pipeline that can manufacture one.
+
+(`denormalize` then maps 0 → 0 only because `DATA_MIN = 0` for this run. This is known
+indirectly but soundly: decode is multiplicative, so a nonzero `DATA_MIN` would yield *no*
+exact zeros whatsoever, and 3.173% are observed.)
+
+The deeper cause is the training objective, not the sampler. EDM trains the denoiser under
+L2 (§1), so `D` learns **E[x₀ | x_σ]** — a conditional mean. The real per-gene marginal is
+a mixture: a point mass at 0 (gene off) plus continuous positive density. **A
+conditional-mean estimator cannot reproduce a point mass.** It returns a smooth value
+straddling zero, and whether a given should-be-zero pixel lands at exactly 0 is just which
+side of zero the prediction fell on. If that error is near-symmetric, ~half get clipped —
+which is what 48.5% is consistent with.
+
+Two corollaries worth recording:
+
+- **This is not the model failing to know which genes are off.** If it did not know, the
+  zeros would be in the wrong *places* and per-gene mean Pearson would not be 0.999817.
+  The model has learned where the near-zero mass sits; it cannot emit a point mass there.
+- **More ODE steps or a smaller `σ_min` will not help.** The obstruction is the objective,
+  not discretization error.
+
+### One confound, bounded
+
+`distribution_report` compares decoded synthetic against the **raw** gene matrix
+(`config.data_path`), which never passes through the image encoding. So part of the gap
+could in principle be an encoding artifact rather than a generator one: a real zero sharing
+an overflow-channel pixel with a nonzero gene decodes to the pixel average, not to zero.
+
+This is bounded and small. Per M3.5, only **13 of 18,154 genes (0.072%)** share an overflow
+slot; every other gene owns a dedicated pixel-channel where a real zero maps to pixel 0 and
+decodes back to exactly 0. The confound can account for ~0.07 percentage points at most,
+not the observed 3.37.
+
+### Diagnostics that would settle it
+
+1. **Decode the real images and count exact zeros.** Decisive, cheap, needs no model. If
+   the result is ≈6.5%, the encoding is exonerated and the whole deficit is the generator;
+   if it is ≈3%, the collision analysis above is wrong.
+2. **Histogram synthetic values in `(0, ε)` against real.** Prediction: an excess of small
+   positive mass matching the zero deficit.
+3. **For genes zero in ≥90% of real samples, inspect the synthetic spread.** Tight and
+   centred near zero supports the conditional-mean account; wide or offset means something
+   else is happening.
+
+### Options
+
+Not ordered by preference — each buys something different.
+
+**A. Zero-indicator channel** *(architecture + preprocessing)*
+Add a channel carrying a per-gene "is-off" logit that the model generates alongside the
+values; threshold it at decode and zero those genes. Gives the diffusion model a place to
+put a discrete decision without leaving continuous space, and reuses the existing
+multi-channel layout and decode-time masking machinery (§2, §3, §6). Costs a preprocessing
+change, a channel-count change (invalidating `sigma_data` and the existing checkpoint), and
+a retrain.
+
+**B. Two-part / zero-inflated output head** *(training objective)*
+The principled version, and what scRNA-seq generative models (scVI and relatives) do with
+ZINB likelihoods: predict a Bernoulli dropout probability per gene alongside the magnitude,
+sample the indicator, then the value. Correct by construction rather than by calibration.
+Largest change — it modifies the loss (§1), which currently depends on the plain-MSE/
+unit-weight property that EDM preconditioning provides.
+
+**C. Per-gene threshold calibrated to the real dropout rate** *(post-processing)*
+Snap decoded values below a per-gene τ to zero, τ chosen so synthetic dropout matches the
+real per-gene rate. Hours, not a retrain, and requires no architecture change. But it
+repairs the *statistic* without repairing the *density* — it would have to be reported as a
+calibration step, not as a modelling result.
+
+### Scope — what this does and does not affect
+
+**Does not affect M6 / M6b.** A classifier is indifferent to whether a gene reads 0.0 or
+0.03; the TSTR numbers stand as reported. This is precisely why
+`distribution_report` exists next to `tstr_scores` in `decoded_tstr.py` — a generator can
+score well on TSTR while emitting vectors that are not credible expression data, and only
+the distributional checks catch that.
+
+**Does affect** any use of these vectors *as expression data*: differential expression,
+dropout-rate analysis, or anything treating zeros as biologically meaningful. Decide this
+before the synthetic corpus is used for a downstream biological claim rather than as
+classifier training rows.
+
+---
+
+## 10. TCGA Corpus Compatibility (Preprocessing + Diffusion Config)
+
+*Source: `preprocessing/preprocess_data.py`, `preprocessing/prepare_training_data.py`,
+`diffusion/diffusion_config.py:get_config`*
+
+TCGA (`RUN_DATASET=tcga`) was added to `preprocessing/` as a second corpus that reuses GTEx's
+flat single-softmax image pipeline directly — it is not RNAseqDB-shaped (see CLAUDE.md's
+"Factorized Conditioning" section): one fine-grained classification target
+(`_primary_disease`, 33 cancer types), not several factorized attributes. Its raw RSEM file
+shares GTEx's exact gene row set and ordering (58,581 genes, same UCSC Xena Toil recompute,
+confirmed by a byte-for-byte diff), so `calculate_data`, `load_samples`, image creation,
+occupancy masking, and sigma_data computation are all unchanged and dataset-agnostic already.
+Only the raw file names and the two phenotype-column indices needed to become dataset-aware
+(done — see CLAUDE.md's "TCGA Support" section for the column-mapping table and the two bugs
+it exposed and fixed: a blank-phenotype-field mapping and an output-directory collision that
+would have overwritten GTEx's shared preprocessing artifacts).
+
+**`diffusion_train.py`/`get_config()` are now adjusted for TCGA.** `get_config()` used to
+decide whether to apply the RNAseqDB factorized-conditioning overlay (§2's `class_labels`
+becoming `[B, A]` instead of `[B]`) by checking `DEFAULT_CONFIG.dataset != GTEX_DATASET` — true
+for *any* non-GTEx corpus, TCGA included, even though TCGA needs the flat path GTEx uses, not
+the factorized one. As written before this fix, `RUN_DATASET=tcga python -m
+diffusion.diffusion_train` would have tried to read an `output/preprocessing/tcga/
+attribute_vocab.json` that TCGA's preprocessing never produces, and failed with
+`FileNotFoundError` before a single training step.
+
+Fixed with an explicit `FACTORIZED_DATASETS = {"rnaseqdb"}` registry in `diffusion_config.py`,
+so the distinction is "RNAseqDB-shaped" (named explicitly) vs. "everything else, including
+GTEx" — not the previous two-way `== / != GTEX_DATASET` check that conflated "non-GTEx" with
+"factorized." `get_config()` now applies `_factorized_overlay` only for datasets in that set,
+and a new `_flat_dataset_overlay` for every other non-GTEx dataset:
+
+```
+get_config(mode)
+  │
+  ├─ dataset == GTEX_DATASET           → config unchanged (CONFIG_LOCAL / CONFIG_DIAGNOSTIC as-is)
+  ├─ dataset in FACTORIZED_DATASETS    → _factorized_overlay   (RNAseqDB: [B, A] class_labels)
+  └─ else (TCGA, or any future flat corpus) → _flat_dataset_overlay (GTEx-shaped: [B] class_labels)
+```
+
+`_flat_dataset_overlay` keeps GTEx's label contract (one `y_primary_disease_or_tissue.npy`,
+`class_labels` stays `[B]`) and corrects only what's actually corpus-specific:
+
+- **`num_classes`**: `CONFIG_LOCAL`/`CONFIG_DIAGNOSTIC` hardcode GTEx's `54` as a literal. A
+  different flat corpus has a different class count (TCGA: 33 cancer types + 1 `NA` = 34), so
+  this is now read back from the real `y_primary_disease_or_tissue.npy` shape that
+  `prepare_training_data.py` wrote, rather than assumed — which would otherwise silently build
+  a wrong-sized `Embedding(num_classes+1, emb_dim)` layer (§2) and either crash on an
+  out-of-range label index or, worse, run without erroring and learn a nonsensical mapping.
+  Missing that file raises `FileNotFoundError` with the exact command to build it first —
+  mirroring `_factorized_overlay`'s existing behavior for a missing `attribute_vocab.json`,
+  rather than silently falling back to 54.
+- **`sigma_data`/`P_mean`**: re-measured from the corpus's own `sigma_data.json` when present
+  (same reasoning as `_factorized_overlay` — §1's 0.1709 is a GTEx measurement, not a constant).
+- **`checkpoint_dir`/`sample_dir`**: nested under `output/diffusion/{mode}/tcga/`, matching how
+  RNAseqDB and every other model-output directory in this repo nests a non-default corpus (see
+  CLAUDE.md's `model_output_dir`).
+
+Verified with a synthetic fixture (a fake 10×34 `y_primary_disease_or_tissue.npy` and a
+`sigma_data.json` written under a scratch `RUN_DATASET=tcga_test`, deleted after the check) since
+no real TCGA preprocessing has been run yet: `num_classes` read back as `34` (not GTEx's `54`),
+`sigma_data`/`P_mean` picked up the fixture's measured value, `checkpoint_dir`/`sample_dir`
+nested correctly for both `local` and `diagnostic` modes, `attributes` stayed `None` (flat path,
+not factorized), and `finetune_excluded` still correctly refuses TCGA (GTEx-only concept, and
+now with a dataset-name-parameterized error message instead of one hardcoded to mention only
+RNAseqDB). `RUN_DATASET=gtex` and `RUN_DATASET=rnaseqdb` were both regression-checked unchanged
+(54 classes / flat vs. 15 tissue classes / 4 factorized attribute tables respectively).
+
+A real retrain on TCGA still needs actual preprocessing run first (`RUN_DATASET=tcga python -m
+preprocessing.prepare_training_data` — not run this pass) so `_flat_dataset_overlay` has a real
+`y_primary_disease_or_tissue.npy` and `sigma_data.json` to read, and should double check class
+balance once that exists: TCGA's smallest classes (45–48 samples for cholangiocarcinoma /
+diffuse large B-cell lymphoma) are much better populated than GTEx's 4–9-sample
+excluded-then-included tail (§5, §5.1), so `finetune_excluded`-style rehearsal training likely
+is not needed — but this has not been verified against TCGA's actual class counts after the
+mean-expression gene filter.

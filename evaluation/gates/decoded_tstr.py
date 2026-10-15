@@ -30,12 +30,12 @@ Three properties keep it honest:
     and reading M6b against 1.0 instead of against that row overstates the gap.
 
 Usage:
-    RUN_DATASET=rnaseqdb python -m evaluation.decoded_tstr \
+    RUN_DATASET=rnaseqdb python -m evaluation.gates.decoded_tstr \
         --synthetic-dir output/diffusion/diagnostic/rnaseqdb/synthetic_w1 \
         --mode diagnostic
 
     # bounded local probe
-    RUN_DATASET=rnaseqdb python -m evaluation.decoded_tstr \
+    RUN_DATASET=rnaseqdb python -m evaluation.gates.decoded_tstr \
         --synthetic-dir <probe replica> --mode local \
         --max-samples 32 --tstr-max-iter 20 --n-runs 1
 """

@@ -20,6 +20,8 @@ output/
 GTEX_phenotype
 gtex_RSEM_Hugo_norm_count
 gtex_gene_expected_count
+TCGA_phenotype_denseDataOnlyDownload.tsv
+tcga_RSEM_Hugo_norm_count
 data/
 
 # VCS and editor junk

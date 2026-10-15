@@ -32,7 +32,7 @@ THREE STANDING CAVEATS, PRINTED ON EVERY RUN
                    data. One global scalar, unrelated to labels.
 
 USAGE
-    RUN_DATASET=rnaseqdb python -m evaluation.tstr_report
+    RUN_DATASET=rnaseqdb python -m evaluation.gates.tstr_report
 """
 
 import argparse
@@ -52,8 +52,22 @@ VINAS = {
     ("condition", "real"): (0.9997, 0.0001, 0.9939, 0.0005),
 }
 
-ROWS = [("tissue", "real"), ("tissue", "synthetic"),
-        ("condition", "real"), ("condition", "synthetic")]
+# Attributes to tabulate. tissue and condition are the two Viñas et al. report,
+# so they are the only ones with a reference column; the covariate attributes
+# (sex, age, stage, grade) have no published counterpart and print "—" there.
+# Every lookup into VINAS goes through .get so an attribute without a reference
+# row degrades to a dash instead of raising, the same convention decoded_tstr
+# already uses.
+ATTRIBUTES = ("tissue", "condition", "sex", "age", "stage", "grade")
+
+ROWS = [(attribute, kind)
+        for attribute in ATTRIBUTES
+        for kind in ("real", "synthetic")]
+
+
+def vinas_row(attribute, kind):
+    """Reference numbers for a cell, or None where the paper reports none."""
+    return VINAS.get((attribute, kind))
 
 
 def load_metrics(metrics_dir, attribute, kind):
@@ -108,11 +122,15 @@ def main():
     collected, missing = {}, []
     for attribute, kind in ROWS:
         path, data = load_metrics(metrics_dir, attribute, kind)
-        v_auc, v_auc_s, v_f1, v_f1_s = VINAS[(attribute, kind)]
+        reference = vinas_row(attribute, kind)
+        v_auc, v_auc_s, v_f1, v_f1_s = reference if reference else (None, None, None, None)
+        v_auc_s_, v_f1_s_ = (f"{v_auc:<10.4f}", f"{v_f1:<10.4f}") if reference else (f"{'—':<10}", f"{'—':<10}")
         label = f"{attribute} / {kind}-trained"
         if data is None:
+            # An attribute with no run yet is normal, not an error: the covariate
+            # rows only exist once ClassiferSmall has been run for them.
             missing.append(label)
-            print(f"  {label:<30} {'—':<18} {'—':<18} {v_auc:<10.4f} {v_f1:<10.4f}")
+            print(f"  {label:<30} {'—':<18} {'—':<18} {v_auc_s_} {v_f1_s_}")
             continue
         mean, std = data["mean"], data["std"]
         collected[f"{attribute}_{kind}"] = {
@@ -121,24 +139,29 @@ def main():
             "ours": {"auc": mean["auc"], "auc_std": std["auc"],
                      "f1_macro": mean["f1_macro"], "f1_macro_std": std["f1_macro"],
                      "f1_weighted": mean["f1_weighted"], "accuracy": mean["accuracy"]},
-            "vinas": {"auc": v_auc, "auc_std": v_auc_s, "f1": v_f1, "f1_std": v_f1_s},
+            "vinas": ({"auc": v_auc, "auc_std": v_auc_s, "f1": v_f1, "f1_std": v_f1_s}
+                      if reference else None),
         }
         print(f"  {label:<30} {fmt(mean['auc'], std['auc']):<18} "
-              f"{fmt(mean['f1_macro'], std['f1_macro']):<18} {v_auc:<10.4f} {v_f1:<10.4f}")
+              f"{fmt(mean['f1_macro'], std['f1_macro']):<18} {v_auc_s_} {v_f1_s_}")
 
     # The cost of the generator, within our own pipeline. This is the number the
     # table exists to produce; the cross-pipeline columns are context for it.
     print()
-    for attribute in ("tissue", "condition"):
+    for attribute in ATTRIBUTES:
         real = collected.get(f"{attribute}_real")
         syn = collected.get(f"{attribute}_synthetic")
         if real and syn:
             d_auc = syn["ours"]["auc"] - real["ours"]["auc"]
             d_f1 = syn["ours"]["f1_macro"] - real["ours"]["f1_macro"]
-            v_d_auc = VINAS[(attribute, "synthetic")][0] - VINAS[(attribute, "real")][0]
-            v_d_f1 = VINAS[(attribute, "synthetic")][2] - VINAS[(attribute, "real")][2]
-            print(f"  {attribute:<10} synthetic - real:  ours ΔAUC={d_auc:+.4f} ΔF1={d_f1:+.4f}"
-                  f"    |  theirs ΔAUC={v_d_auc:+.4f} ΔF1={v_d_f1:+.4f}")
+            ref_syn, ref_real = vinas_row(attribute, "synthetic"), vinas_row(attribute, "real")
+            has_ref = ref_syn is not None and ref_real is not None
+            v_d_auc = ref_syn[0] - ref_real[0] if has_ref else None
+            v_d_f1 = ref_syn[2] - ref_real[2] if has_ref else None
+            theirs = (f"    |  theirs ΔAUC={v_d_auc:+.4f} ΔF1={v_d_f1:+.4f}"
+                      if has_ref else "    |  theirs —  (no published row)")
+            print(f"  {attribute:<10} synthetic - real:  ours ΔAUC={d_auc:+.4f} "
+                  f"ΔF1={d_f1:+.4f}{theirs}")
 
     ceiling = read_ceiling(config)
     if ceiling:

@@ -22,7 +22,7 @@ from collections import Counter
 import json
 import time
 
-from preprocessing.artifact_paths import SHARED_DIR as BASE_DATA_DIR
+from preprocessing.artifact_paths import SHARED_DIR as BASE_DATA_DIR, DEFAULT_DATASET
 
 
 def to_categorical(y, num_classes):
@@ -36,10 +36,47 @@ def to_categorical(y, num_classes):
     one_hot[np.arange(len(y)), y] = 1.0
     return one_hot
 
-# List of samples and their features and phenotypes
-GTEX_PHENOTYPE = "GTEX_phenotype"
+# Raw phenotype/RSEM files and phenotype-column layout for every corpus that flows
+# through THIS (GTEx-shaped, image-based) pipeline. RNAseqDB is not here — it never
+# reaches this module, since it has its own loader (prepare_rnaseqdb_data.py /
+# rnaseqdb_loader.py) that reads a completely different vector layout.
+#
+# `primary_column`/`secondary_column` are 0-indexed positions in the tab-separated
+# phenotype file (column 0 is always the sample id):
+#   primary_column   the fine-grained classification target -> y_primary_disease_or_tissue.npy
+#                       GTEx: body_site_detail (SMTSD), a tissue        (col 1)
+#                       TCGA: _primary_disease, a cancer type           (col 3)
+#   secondary_column the coarser secondary grouping -> y_primary_site.npy
+#                       GTEx: _primary_site                             (col 2)
+#                       TCGA: sample_type (tumor / normal / metastatic) (col 2)
+# The TCGA phenotype file has no analogue of GTEx's _gender/_patient/_cohort
+# columns, but nothing here reads those, so their absence is not an issue.
+_RAW_SOURCES = {
+    "gtex": dict(
+        phenotype_file="GTEX_phenotype",
+        rsem_file="gtex_RSEM_Hugo_norm_count",
+        primary_column=1,
+        secondary_column=2,
+    ),
+    "tcga": dict(
+        phenotype_file="TCGA_phenotype_denseDataOnlyDownload.tsv",
+        rsem_file="tcga_RSEM_Hugo_norm_count",
+        primary_column=3,
+        secondary_column=2,
+    ),
+}
+# Any RUN_DATASET value not listed above (e.g. "rnaseqdb", which never reaches this
+# module) falls back to the GTEx layout rather than raising here.
+_ACTIVE_SOURCE = _RAW_SOURCES.get(DEFAULT_DATASET, _RAW_SOURCES["gtex"])
+
+# List of samples and their features and phenotypes. Name kept for backward
+# compatibility with existing imports; the VALUE now follows RUN_DATASET.
+GTEX_PHENOTYPE = _ACTIVE_SOURCE["phenotype_file"]
 # List of gene expressions across samples
-RSEM_HUGO_NORM_COUNT = "gtex_RSEM_Hugo_norm_count"
+RSEM_HUGO_NORM_COUNT = _ACTIVE_SOURCE["rsem_file"]
+# Phenotype-column indices for the active dataset (see table above).
+PRIMARY_PHENOTYPE_COLUMN = _ACTIVE_SOURCE["primary_column"]
+SECONDARY_PHENOTYPE_COLUMN = _ACTIVE_SOURCE["secondary_column"]
 
 def load_if_not_exists(file_path, calculate, force=False, **kwargs):
   """
@@ -100,20 +137,23 @@ def load_samples():
     samples = np.asarray(samples.split('\t')[1:])
     return np.char.strip(samples)
 
-def generate_phenotype_mapping(source_file=GTEX_PHENOTYPE, target_column=1):
+def generate_phenotype_mapping(source_file=GTEX_PHENOTYPE, target_column=PRIMARY_PHENOTYPE_COLUMN):
   """
-  Create mapping from sample ID to phenotype (body site).
-  
-  Reads: GTEX_PHENOTYPE file (tab-separated)
-  Format: sample_id\tbody_site\t...
-  
+  Create mapping from sample ID to phenotype (primary classification target).
+
+  Reads: phenotype file (tab-separated)
+  Format: sample_id\t...\ttarget_column value\t...
+
   Args:
     source_file: Path to phenotype file
-    target_column: Column index for phenotype (1 = body site)
-    
+    target_column: Column index for phenotype (see PRIMARY/SECONDARY_PHENOTYPE_COLUMN)
+
   Returns:
     dict: {sample_id: phenotype}
     Example: {'GTEX-1117F-0226-SM-5GZZ7': 'Brain - Cortex', ...}
+    A blank field (TCGA has ~72 samples with an empty sample_type) maps to "NA",
+    consistent with how get_phenotypes() already treats a sample_id absent from
+    this dict entirely.
   """
   print(f"Reading data from {source_file}")
   with open(source_file, "r") as f:
@@ -121,7 +161,8 @@ def generate_phenotype_mapping(source_file=GTEX_PHENOTYPE, target_column=1):
     _dict = {}
     for line in f:
       fileds = line.split('\t')
-      _dict[fileds[0].strip()] = fileds[target_column].strip()
+      value = fileds[target_column].strip()
+      _dict[fileds[0].strip()] = value if value else "NA"
     return _dict
 
 def get_phenotypes(samples, sample_to_phenotype):
@@ -221,11 +262,14 @@ def print_class_label_mapping(y_file_path):
     y_file_path: Path to y_primary_disease_or_tissue.npy or y_primary_site.npy
       (as saved by preprocessing.prepare_training_data)
   """
+  # Derived from y_file_path's own directory (not BASE_DATA_DIR) so this works
+  # for a non-GTEx dataset's nested artifact_dir too, e.g. output/preprocessing/tcga/.
   filename = os.path.basename(y_file_path)
+  data_dir = os.path.dirname(y_file_path)
   if "primary_disease_or_tissue" in filename:
-    phenotypes_path = f"{BASE_DATA_DIR}/sample_body_site_phenotypes.npy"
+    phenotypes_path = os.path.join(data_dir, "sample_body_site_phenotypes.npy")
   elif "primary_site" in filename:
-    phenotypes_path = f"{BASE_DATA_DIR}/sample_primary_site_phenotypes.npy"
+    phenotypes_path = os.path.join(data_dir, "sample_primary_site_phenotypes.npy")
   else:
     raise ValueError(f"Unrecognized y label file: {filename}")
 

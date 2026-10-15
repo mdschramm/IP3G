@@ -15,7 +15,6 @@ import numpy as np
 from tensorflow.keras import backend as K
 import matplotlib.pyplot as plt
 from classifer.training_data import ImageBatches, describe_split, make_split
-from preprocessing.filter_utils import EXCLUDED_CLASSES
 from preprocessing.artifact_paths import GTEX_DATASET, PreprocessingConfig, model_output_dir
 
 RUN_MODE = os.environ.get("RUN_MODE", "local")
@@ -219,10 +218,14 @@ def main():
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--height", type=int, default=128)
     p.add_argument("--channels", type=int, default=16)
-    p.add_argument("--attribute", choices=("tissue", "condition"), default=None,
-                   help="rnaseqdb only: which attribute to classify. Viñas et al. "
-                        "§5.2.2 reports both a 15-way tissue row and a binary "
-                        "cancer/normal row. Default: the corpus's usual label array.")
+    p.add_argument("--attribute", default=None,
+                   help="rnaseqdb only: which attribute to classify, i.e. which "
+                        "y_<attribute>.npy to load. Viñas et al. §5.2.2 reports a "
+                        "15-way tissue row and a binary cancer/normal row; the "
+                        "covariate attributes (sex, age, stage, grade) work here too "
+                        "— num_classes comes from the array's own width. Not a fixed "
+                        "choices= list, so a corpus can add attributes without "
+                        "editing this file. Default: the corpus's usual label array.")
     p.add_argument("--synthetic-dir", default=None,
                    help="train on the synthetic replica in this directory instead of "
                         "the real training split. Validation ALWAYS stays on real data.")
@@ -264,12 +267,7 @@ def main():
     images = np.load(config.resized_expressions_path, mmap_mode="r")
     y = np.load(label_path).astype(np.float32)
 
-    # Class exclusion is a GTEx-only concept: those indices name GTEx body sites
-    # with too few samples. RNAseqDB keeps every class (empty EXCLUDED_CLASSES).
     keep = np.arange(len(y))
-    if RUN_DATASET == GTEX_DATASET and EXCLUDED_CLASSES:
-        keep = keep[~np.isin(y.argmax(1), EXCLUDED_CLASSES)]
-        print(f"  excluded GTEx classes {EXCLUDED_CLASSES}: {len(keep)} samples remain")
 
     if os.path.exists(config.labels_path):
         frame = pd.read_csv(config.labels_path).iloc[keep].reset_index(drop=True)

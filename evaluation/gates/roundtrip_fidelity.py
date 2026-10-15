@@ -28,9 +28,9 @@ WHAT IT IS FOR
     on the reference paper's own metric.
 
 USAGE
-    RUN_DATASET=rnaseqdb python -m evaluation.roundtrip_fidelity
-    RUN_DATASET=rnaseqdb python -m evaluation.roundtrip_fidelity --width 256 --height 256 --channels 1
-    RUN_DATASET=rnaseqdb python -m evaluation.roundtrip_fidelity --max-genes 3000 --skip-tstr  # fast local
+    RUN_DATASET=rnaseqdb python -m evaluation.gates.roundtrip_fidelity
+    RUN_DATASET=rnaseqdb python -m evaluation.gates.roundtrip_fidelity --width 256 --height 256 --channels 1
+    RUN_DATASET=rnaseqdb python -m evaluation.gates.roundtrip_fidelity --max-genes 3000 --skip-tstr  # fast local
 """
 
 import argparse
@@ -92,6 +92,10 @@ def main():
     p.add_argument("--max-genes", type=int, default=None,
                    help="subsample genes for the gamma metrics (memory: cost is quadratic)")
     p.add_argument("--max-samples", type=int, default=None)
+    p.add_argument("--attributes", default="tissue,condition",
+                       help="Label columns to compute a TSTR ceiling for. "
+                            "Columns absent from labels.csv are skipped, so a "
+                            "wider list is safe across corpora.")
     p.add_argument("--skip-tstr", action="store_true")
     p.add_argument("--skip-bound", action="store_true")
     p.add_argument("--tstr-max-iter", type=int, default=300)
@@ -161,7 +165,7 @@ def main():
         from sklearn.model_selection import train_test_split
         labels = pd.read_csv(config.labels_path).iloc[:len(rt)]
         print(f"\n[5] TSTR — train on roundtrip, test on real (MLP 64x64, 5 runs)")
-        for attr in ("tissue", "condition"):
+        for attr in args.attributes.split(","):
             if attr not in labels.columns:
                 continue
             y = pd.factorize(labels[attr], sort=True)[0]

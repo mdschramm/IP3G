@@ -16,10 +16,10 @@ from tensorflow.keras.optimizers import Adam
 import os
 import tensorflow as tf
 import numpy as np
+import pandas as pd
 from tensorflow.keras import backend as K
 import matplotlib.pyplot as plt
-from sklearn.model_selection import train_test_split
-from preprocessing.filter_utils import filter_classes, EXCLUDED_CLASSES
+from classifer.training_data import ImageBatches, make_split
 from preprocessing.artifact_paths import DEFAULT_CONFIG, model_output_dir
 
 RUN_MODE = os.environ.get("RUN_MODE", "local")
@@ -31,12 +31,39 @@ LABEL_FILE = "y_primary_disease_or_tissue.npy"
 MODEL_OUTPUT_FILE = "classifier.keras"
 
 def load_data(feature_file, label_file):
-    x_train =np.load(feature_file)
-    y_train=np.load(label_file)
+    """Mmap the feature array and compute a stratified train/val split.
+
+    Returns the raw ingredients (mmap array, full label array, and train/val
+    index arrays) rather than materialized x_train/x_val copies — build an
+    ImageBatches (classifer/training_data.py) at the call site to turn an
+    index array into a batch generator.
+
+    The original version did `x_train = np.load(feature_file)` (one full-corpus
+    copy) then `x_train[train_idx], x_train[val_idx]` (two more full-size-ish
+    copies, since both sides of that tuple assignment are evaluated before the
+    old x_train is freed) — three ~10GB+ arrays alive at once for TCGA's 10.3GB
+    corpus, which OOM'd a 26GB VM even though GTEx's smaller 8.2GB corpus fit
+    the same pattern.
+
+    train_idx/val_idx are returned sorted (not sklearn's shuffled split order):
+    ImageBatches(..., shuffle=False) sorts each batch internally for memmap
+    locality, which would otherwise permute predictions relative to y[idx] and
+    quietly scramble any report that pairs them up (see ClassiferSmall.py's
+    identical fix, same reason). A shuffled training generator
+    (ImageBatches(..., shuffle=True)) reshuffles on top regardless, so
+    pre-sorting costs training nothing.
+    """
+    x = np.load(feature_file, mmap_mode='r')
+    y_train = np.load(label_file).astype(np.float32)
     num_classes = y_train.shape[1]
-    x_train, y_train = filter_classes(x_train, y_train, EXCLUDED_CLASSES)
-    x_train, x_val, y_train, y_val = train_test_split(x_train, y_train, test_size=0.25, random_state=1)
-    return x_train, x_val, y_train, y_val, num_classes
+    # Stratified rather than a plain random split: the smallest classes have as few
+    # as 4 samples, and an unstratified 75/25 split has real odds of leaving one of
+    # them absent from the validation side entirely (or from training entirely),
+    # making that class's contribution to accuracy undefined rather than just noisy.
+    # make_split is the same shared logic the diffusion/RNAseqDB pipelines use.
+    train_idx, val_idx = make_split(
+        {"label": y_train}, pd.DataFrame(index=range(len(y_train))), mode="stratified")
+    return x, y_train, np.sort(train_idx), np.sort(val_idx), num_classes
 
 
 def recall_m(y_true, y_pred):
@@ -87,10 +114,9 @@ def get_model(num_classes, input_shape=DEFAULT_CONFIG.image_shape):
     model.summary()
     return model
 
-def train_model(model, x_train, y_train, x_val, y_val):
+def train_model(model, train_ds, val_ds):
     stop_early = tf.keras.callbacks.EarlyStopping(monitor='val_loss', patience=5 ,restore_best_weights=True)
-    hist = model.fit(x_train, y_train, epochs=100, validation_data=(x_val, y_val), callbacks=[stop_early])
-    # hist = model.fit(x_train, y_train, epochs=2, validation_data=(x_val, y_val), callbacks=[stop_early])
+    hist = model.fit(train_ds, epochs=100, validation_data=val_ds, callbacks=[stop_early])
     return hist
 
 
@@ -118,9 +144,9 @@ def plot_history(hist):
     print(f"Accuracy plot saved to {DATA_DIR}/classifier_accuracy.png")
 
 
-def evaluate_model(model, x_train, y_train, x_val, y_val):
-    model.evaluate(x_train, y_train)
-    model.evaluate(x_val, y_val)
+def evaluate_model(model, train_ds, val_ds):
+    model.evaluate(train_ds)
+    model.evaluate(val_ds)
 
 def save_model(model, file_path=f"{DATA_DIR}/{MODEL_OUTPUT_FILE}", weights_only=True):
     # Save weights only (no optimizer state) - ~467MB instead of ~1.4GB
@@ -148,7 +174,9 @@ if __name__ == "__main__":
     )
 
     os.makedirs(DATA_DIR, exist_ok=True)
-    x_train, x_val, y_train, y_val, num_classes = load_data(f"{PREPROCESSING_DIR}/{FEATURE_FILE}", f"{PREPROCESSING_DIR}/{LABEL_FILE}")
+    x, y, train_idx, val_idx, num_classes = load_data(f"{PREPROCESSING_DIR}/{FEATURE_FILE}", f"{PREPROCESSING_DIR}/{LABEL_FILE}")
+    train_ds = ImageBatches(x, y, train_idx, batch_size=32, shuffle=True)
+    val_ds = ImageBatches(x, y, val_idx, batch_size=32)
     model = get_model(num_classes)
     model.summary()
 
@@ -156,7 +184,7 @@ if __name__ == "__main__":
     if load_model:
         model = tf.keras.models.load_model(f"{DATA_DIR}/{MODEL_OUTPUT_FILE}")
     else:
-        hist = train_model(model, x_train, y_train, x_val, y_val)
+        hist = train_model(model, train_ds, val_ds)
         save_model(model)
         plot_history(hist)
-    evaluate_model(model, x_train, y_train, x_val, y_val)
+    evaluate_model(model, train_ds, val_ds)

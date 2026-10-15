@@ -30,9 +30,7 @@ from preprocessing.artifact_paths import DEFAULT_CONFIG
 
 PREPROCESSING_DIR = DEFAULT_CONFIG.artifact_dir
 DIFFUSION_DIR     = "output/diffusion/diagnostic"
-OUTPUT_DIR        = "evaluation/fidelity_analysis"
-
-EXCLUDED_CLASSES  = [6, 24, 25, 31]
+OUTPUT_DIR        = os.path.join(DEFAULT_CONFIG.evaluation_dir, "fidelity_analysis")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -63,11 +61,8 @@ def _pairwise_l2(A, B):
 
 
 def _active_classes(y_synth, y_real):
-    """Return sorted list of class indices present in both datasets and not excluded."""
-    return sorted(
-        c for c in np.unique(y_synth)
-        if c not in EXCLUDED_CLASSES and np.sum(y_real == c) > 0
-    )
+    """Return sorted list of class indices present in both datasets."""
+    return sorted(c for c in np.unique(y_synth) if np.sum(y_real == c) > 0)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

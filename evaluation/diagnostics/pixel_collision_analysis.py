@@ -12,9 +12,9 @@ then reports:
      whether the pixel is a singleton (1 gene) or a collision (>1 genes)
 
 USAGE:
-    python -m evaluation.pixel_collision_analysis
-    python -m evaluation.pixel_collision_analysis --width 256 --height 256 --channels 1
-    python -m evaluation.pixel_collision_analysis --width 512 --height 512 --channels 1
+    python -m evaluation.diagnostics.pixel_collision_analysis
+    python -m evaluation.diagnostics.pixel_collision_analysis --width 256 --height 256 --channels 1
+    python -m evaluation.diagnostics.pixel_collision_analysis --width 512 --height 512 --channels 1
 
 REQUIRES:
     output/preprocessing/tsne_results.npy                      (shared, size-independent)

@@ -9,6 +9,8 @@ Implements:
 - U-Net encoder-decoder architecture
 """
 
+import math
+
 import numpy as np
 import tensorflow as tf
 from tensorflow import keras
@@ -426,11 +428,22 @@ class FactorizedConditioning(layers.Layer):
         direction, so a sample can be pushed toward "tumor" without also being
         pushed toward the tissue that dominates the tumor set.
 
-    Attribute embeddings are AVERAGED, not summed: the sum of A unit-scale
-    embeddings grows like sqrt(A), which would silently rescale the conditioning
-    signal relative to the flat path and invalidate its tuned res_balance and
-    learning rate. The averaging constant is absorbable by the tables during
-    training; the initialization scale is what matters.
+    Attribute embeddings are combined with a 1/sqrt(A) normalization, not a
+    plain sum and not a mean. The sum of A unit-scale independent embeddings
+    grows like sqrt(A), which would rescale the conditioning signal relative to
+    the flat path and invalidate its tuned res_balance and learning rate. A
+    plain mean (1/A) over-corrects in the other direction: it shrinks the total
+    as 1/sqrt(A), so the attribute signal fades relative to the fixed-size time
+    embedding as attributes are added. Dividing by sqrt(A) holds the total
+    constant for any A, which is what lets the attribute count grow without
+    re-tuning. Each attribute's individual share still falls, as 1/sqrt(A) —
+    that is unavoidable and correct, since a fixed-width vector has to be
+    shared out. The constant is absorbable by the tables during training; the
+    initialization scale is what matters.
+
+    A=4 -> A=8 under the old mean would have cut the total attribute signal by
+    29% and each table's share by half; under 1/sqrt(A) the total is unchanged
+    and each share falls from 0.500 to 0.354.
     """
 
     def __init__(self, attribute_sizes, embedding_dim, **kwargs):
@@ -462,7 +475,7 @@ class FactorizedConditioning(layers.Layer):
         for i, embedding in enumerate(self.attribute_embeddings):
             e = embedding(class_labels[:, i])   # [B, emb_dim]
             attr_emb = e if attr_emb is None else attr_emb + e
-        attr_emb = attr_emb / float(len(self.attribute_embeddings))
+        attr_emb = attr_emb / math.sqrt(float(len(self.attribute_embeddings)))
 
         return time_emb + attr_emb
 

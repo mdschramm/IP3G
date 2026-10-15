@@ -210,7 +210,23 @@ def tstr_scores(x_train, y_train, x_test, y_test, n_runs=5, seed=0, max_iter=300
             auc = roc_auc_score(y_test, proba[:, pos])
         else:
             y_bin = label_binarize(y_test, classes=clf.classes_)
-            auc = roc_auc_score(y_bin, proba, multi_class="ovr", average="macro")
+            # A level present in train but absent from the test split gives an
+            # all-zero (or all-one) column, whose one-vs-rest AUC is undefined —
+            # and one such column turns the macro average into nan, silently
+            # voiding the whole row. This bites the covariate attributes, whose
+            # `unknown` sentinel is rare: sex is ~0.16% of the corpus, so a
+            # 2,287-sample test split often contains none of it. Score only the
+            # levels the test split actually realises. Dropping a column is safe
+            # for OvR AUC because each column is ranked independently, so the
+            # remaining columns' rankings — and their AUCs — are unchanged.
+            realised = (y_bin.sum(0) > 0) & (y_bin.sum(0) < len(y_bin))
+            if realised.all():
+                auc = roc_auc_score(y_bin, proba, multi_class="ovr", average="macro")
+            elif realised.sum() >= 1:
+                auc = roc_auc_score(y_bin[:, realised], proba[:, realised],
+                                    average="macro")
+            else:
+                auc = float("nan")
         runs.append({
             "auc": float(auc),
             "f1_macro": float(f1_score(y_test, pred, average="macro")),

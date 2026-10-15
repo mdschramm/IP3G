@@ -44,7 +44,8 @@ from preprocessing.preprocess_data import (
     generate_phenotype_mapping,
     get_phenotypes,
     get_y_train,
-    GTEX_PHENOTYPE
+    GTEX_PHENOTYPE,
+    SECONDARY_PHENOTYPE_COLUMN,
 )
 from preprocessing.image_preprocessing import (
     get_tsne_data,
@@ -55,7 +56,7 @@ from preprocessing.image_preprocessing import (
     create_multichannel_expression_images_from_tsne,
     pad_data,
 )
-from preprocessing.artifact_paths import PreprocessingConfig, SHARED_DIR
+from preprocessing.artifact_paths import PreprocessingConfig
 
 # Visualization functions (save to PNG files)
 from preprocessing.visualization import plot_tsne, plot_bounding_box, plot_convex_hull
@@ -66,7 +67,7 @@ if __name__ == "__main__":
     import os
 
     parser = argparse.ArgumentParser(
-        description="Prepare GTEx training data as multichannel expression images"
+        description="Prepare training data (GTEx or TCGA, via RUN_DATASET) as multichannel expression images"
     )
     parser.add_argument("--width", type=int, default=PreprocessingConfig().width)
     parser.add_argument("--height", type=int, default=PreprocessingConfig().height)
@@ -77,7 +78,12 @@ if __name__ == "__main__":
     assert config.width == config.height, "Pipeline assumes a square target image (width == height)"
     TARGET_SIZE = config.width
 
-    OUT = SHARED_DIR             # size/channel-independent artifacts
+    # size/channel-independent artifacts. NOT the SHARED_DIR module constant directly:
+    # dataset_dir resolves to SHARED_DIR itself for GTEx (dataset == GTEX_DATASET, so
+    # this is a no-op there) but to SHARED_DIR/{dataset} for anything else (e.g. TCGA) —
+    # using SHARED_DIR unconditionally here would silently write a non-GTEx corpus's
+    # data.npy/samples.npy/etc. into the GTEx directory and overwrite it.
+    OUT = config.dataset_dir
     ARTIFACT_DIR = config.artifact_dir  # size/channel-dependent artifacts
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
@@ -211,7 +217,12 @@ if __name__ == "__main__":
 
     out_path = config.resized_expressions_path
     if not os.path.exists(out_path):
-        np.save(out_path, data.astype(np.float32))
+        # copy=False matters: pad_data's output is already float32, and without it
+        # .astype() unconditionally copies — a third ~10GB+ transient array on top of
+        # the unpadded and padded arrays already resident, which is exactly what pushed
+        # a 10,535-sample corpus (TCGA) over a 25GB VM's OOM ceiling in practice, even
+        # though GTEx's smaller 7,851-sample corpus happened to fit without it.
+        np.save(out_path, data.astype(np.float32, copy=False))
         print(f"  Saved: {out_path}")
     else:
         data = np.load(out_path)
@@ -251,7 +262,7 @@ if __name__ == "__main__":
     primary_site_mapping = load_if_not_exists(f"{OUT}/primary_site_mapping.json",
         generate_phenotype_mapping,
         source_file=GTEX_PHENOTYPE,
-        target_column=2)
+        target_column=SECONDARY_PHENOTYPE_COLUMN)
     sample_primary_site_phenotypes = load_if_not_exists(f"{OUT}/sample_primary_site_phenotypes.npy",
         get_phenotypes,
         samples=samples,

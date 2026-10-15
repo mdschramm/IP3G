@@ -5,6 +5,8 @@ import os
 
 from preprocessing.artifact_paths import DEFAULT_CONFIG, Y_PRIMARY_DISEASE_OR_TISSUE_PATH
 
+OUTPUT_DIR = os.path.join(DEFAULT_CONFIG.evaluation_dir, "explore")
+
 def get_class_stats():
     y = np.load(Y_PRIMARY_DISEASE_OR_TISSUE_PATH)
     # convert from 1hot encoding
@@ -91,17 +93,15 @@ def get_class_stats():
     """
 
 def show_example_images_from_each_class(n=4, selected_classes=None):
-    # Create evaluation/explore if doesn't already exist
-    if not os.path.exists('evaluation/explore'):
-        os.makedirs('evaluation/explore')
+    # Create OUTPUT_DIR if it doesn't already exist
+    if not os.path.exists(OUTPUT_DIR):
+        os.makedirs(OUTPUT_DIR)
     x = np.load(DEFAULT_CONFIG.resized_expressions_path)
     y = np.load(Y_PRIMARY_DISEASE_OR_TISSUE_PATH)
     # convert from 1hot encoding
     y = np.argwhere(y == 1)[:, 1]
     unique = np.unique(y)
-    excluded_classes = [6, 24, 25, 31]
     for cls in unique:
-        if cls in excluded_classes: continue
         if selected_classes is not None and cls not in selected_classes: continue
         idx = np.where(y == cls)[0]
         idx = np.random.choice(idx, n, replace=False)
@@ -114,7 +114,7 @@ def show_example_images_from_each_class(n=4, selected_classes=None):
             ax.set_title(f"Class {cls}")
         for i in range(n, 2 * n_cols):
             axes[i // n_cols, i % n_cols].axis('off')
-        plt.savefig(f"evaluation/explore/examples_class_{cls}.png")
+        plt.savefig(os.path.join(OUTPUT_DIR, f"examples_class_{cls}.png"))
 
 show_example_images_from_each_class(selected_classes=[0, 23, 38, 53])
  
@@ -125,7 +125,7 @@ def show_pixel_distribution():
     # X_train = np.load(DEFAULT_CONFIG.resized_expressions_path).astype(np.float32)
     X_train = np.load(DEFAULT_CONFIG.resized_expressions_path).astype(np.float32)
     plt.hist(X_train.flatten(), bins=100)
-    plt.savefig('evaluation/explore/pixel_distribution.png')
+    plt.savefig(os.path.join(OUTPUT_DIR, 'pixel_distribution.png'))
 
 # show_pixel_distribution()
 

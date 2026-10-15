@@ -39,7 +39,7 @@ USAGE:
     X, genes, labels = load_rnaseqdb()
     # X:      (9147, 18154) float32, log2(FPKM+1) clipped to [0, LOG2_CLIP]
     # genes:  DataFrame with Hugo_Symbol / Entrez_Gene_Id, row-aligned to X's columns
-    # labels: DataFrame with sample_id, tissue, condition, subtype, source
+    # labels: DataFrame with sample_id + every name in ATTRIBUTES
 """
 
 from __future__ import annotations
@@ -51,6 +51,9 @@ import urllib.request
 
 import numpy as np
 import pandas as pd
+
+from preprocessing.covariate_join import (COVARIATES, NOT_APPLICABLE, UNKNOWN,
+                                          CovariateTables, verify_gtex_sex_agreement)
 
 # ---------------------------------------------------------------- constants --
 
@@ -90,7 +93,11 @@ TCGA_TO_TISSUE = {
     "esca": ESCA_TISSUE,
 }
 
-ATTRIBUTES = ("tissue", "condition", "subtype", "source")
+# Column order is a hard contract: column a of the diffusion model's
+# class_labels array indexes embedding table a (diffusion_config.py's
+# FACTORIZED_ATTRIBUTES). APPEND only -- inserting would silently rebind every
+# existing checkpoint's tables to the wrong vocabulary.
+ATTRIBUTES = ("tissue", "condition", "subtype", "source") + COVARIATES
 
 # Subtype value for every normal sample. Deliberately distinct from the
 # classifier-free-guidance null token, which means "any subtype" and lives at
@@ -183,12 +190,20 @@ def _tcga_condition_from_barcode(barcode: str) -> str:
     raise ValueError(f"Unexpected TCGA sample type {code:02d} in {barcode!r}")
 
 
-def label_rows(path: str, sample_ids: list[str]) -> list[dict]:
-    """Derive the four label attributes for every sample in one matrix file.
+def label_rows(path: str, sample_ids: list[str],
+               covariates: CovariateTables | None = None) -> list[dict]:
+    """Derive every label attribute for the samples in one matrix file.
 
     Tissue, condition, subtype and source all come from the filename. For TCGA
     files the condition is independently re-derived from each barcode and the
     two must agree — a free consistency check on the upstream release.
+
+    Sex, age, stage and grade cannot come from a filename or a barcode; they
+    are joined per donor from external clinical tables. Pass `covariates` to
+    include them. With it omitted only the four filename-derived attributes are
+    emitted, which is no longer enough for ATTRIBUTES and will fail downstream
+    in build_vocab — the parameter is optional only so the filename-derivation
+    logic stays independently testable.
     """
     code, kind = parse_filename(path)
 
@@ -213,13 +228,16 @@ def label_rows(path: str, sample_ids: list[str]) -> list[dict]:
                     f"{os.path.basename(path)}: filename says {condition} but "
                     f"barcode {sid} says {from_barcode}"
                 )
-        rows.append({
+        row = {
             "sample_id": sid,
             "tissue": tissue,
             "condition": condition,
             "subtype": subtype,
             "source": source,
-        })
+        }
+        if covariates is not None:
+            row.update(covariates.covariates_for(sid, source, condition))
+        rows.append(row)
     return rows
 
 
@@ -290,11 +308,12 @@ def load_rnaseqdb(
 
     if verbose:
         print("\n[2/3] Building label frame...")
+    covariates = CovariateTables.load()
     label_records, per_file_counts = [], []
     for path in files:
         ids = _read_header(path)
         per_file_counts.append(len(ids))
-        label_records.extend(label_rows(path, ids))
+        label_records.extend(label_rows(path, ids, covariates))
     labels = pd.DataFrame.from_records(label_records)
 
     n_samples = len(labels)
@@ -303,8 +322,24 @@ def load_rnaseqdb(
     if labels["sample_id"].duplicated().any():
         dupes = labels.loc[labels["sample_id"].duplicated(), "sample_id"].tolist()
         raise ValueError(f"Duplicate sample IDs across files: {dupes[:5]}")
+
+    # Independent corroboration of the GTEx half of the sex join. The subject
+    # file is keyed by donor and GTEX_phenotype by sample, so agreement means
+    # the donor-key reduction is right. A wrong reduction would otherwise only
+    # surface as a quietly degraded sex embedding after hours of training.
+    gtex_ids = labels.loc[labels["source"] == "gtex", "sample_id"].tolist()
+    checked = verify_gtex_sex_agreement(gtex_ids, covariates)
+
     if verbose:
         print(f"  {n_samples} samples, barcode/filename condition check passed")
+        print(f"  GTEx sex agrees across two independent files on {checked} rows")
+        for attribute in COVARIATES:
+            counts = labels[attribute].value_counts()
+            informative = int(counts.drop(labels=[UNKNOWN, NOT_APPLICABLE],
+                                          errors="ignore").sum())
+            print(f"    {attribute:<6} {len(counts)} levels, "
+                  f"{informative}/{n_samples} informative "
+                  f"({100 * informative / n_samples:.1f}%)")
 
     # Fill column blocks in place rather than concatenating 52 frames, which
     # would hold the whole corpus in memory twice at peak.

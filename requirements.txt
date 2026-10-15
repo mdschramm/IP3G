@@ -102,6 +102,7 @@ tensorflow-datasets==4.9.9
 tensorflow-metadata==1.17.1
 tensorflow-metal==1.2.0
 termcolor==3.1.0
+umap-learn==0.5.7
 threadpoolctl==3.6.0
 toml==0.10.2
 tornado @ file:///private/var/folders/nz/j6p8yfhx1mv_0grj5xl4650h0000gp/T/abs_0axef5a0m0/croot/tornado_1733960501260/work

@@ -55,14 +55,23 @@ COPY diffusion/ /app/diffusion/
 # Pinned third-party metric implementation (Vinas et al.) used by the
 # encoding-fidelity gate and the synthetic-vs-real comparison.
 COPY external/ /app/external/
+# Donor-level clinical tables for the covariate join (preprocessing/covariate_join.py).
+# GTEx subject phenotypes carry the ONLY source of age for the GTEx half; the Xena
+# TCGA-CDR table carries sex/age/stage/grade for the TCGA half. 2.4 MB combined.
+# GTEX_phenotype itself stays a bind-mount — it is listed in .dockerignore and
+# every run_remote* helper already mounts it at /app/GTEX_phenotype.
+COPY GTEx_Analysis_v8_Annotations_SubjectPhenotypesDS.txt /app/
+COPY Survival_SupplementalTable_S1_20171025_xena_sp /app/
 
 # Default command; override with `docker run ... <script>`
 #
 # -P (PYTHONSAFEPATH) keeps the script's own directory OFF sys.path. Without it,
-# `python evaluation/roundtrip_fidelity.py` puts /app/evaluation first, where the
+# `python evaluation/test_vinas_equivalence.py` puts /app/evaluation first, where the
 # module evaluation/evaluation.py shadows the evaluation PACKAGE and any
-# `from evaluation import <sibling>` fails. Every import in this repo is
-# package-qualified and PYTHONPATH=/app resolves them all, so nothing needs the
-# script directory on the path.
+# `from evaluation import <sibling>` fails. (Scripts under evaluation/gates/ or
+# evaluation/diagnostics/ no longer sit next to evaluation.py, so this particular
+# failure mode wouldn't repro for those — but every import in this repo is
+# package-qualified and PYTHONPATH=/app resolves them all regardless, so nothing
+# needs the script directory on the path.)
 ENTRYPOINT ["python", "-u", "-P"]
 CMD ["preprocessing/prepare_training_data.py"]

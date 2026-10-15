@@ -120,6 +120,7 @@ dependencies:
       - scikit-learn==1.6.1
       - scipy==1.15.2
       - seaborn==0.13.2
+      - umap-learn==0.5.7
       - simple-parsing==0.1.7
       - six==1.17.0
       - soupsieve==2.7

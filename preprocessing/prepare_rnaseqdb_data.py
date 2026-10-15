@@ -77,6 +77,7 @@ from preprocessing.label_frame import (
     one_hot,
     save_vocab,
 )
+from preprocessing.covariate_join import NOT_APPLICABLE
 from preprocessing.preprocess_data import load_if_not_exists
 from preprocessing.rnaseqdb_loader import (
     ATTRIBUTES,
@@ -252,6 +253,17 @@ def main():
         ("2 conditions", len(vocab["condition"]) == 2, f"{len(vocab['condition'])}"),
         ("20 subtypes", len(vocab["subtype"]) == 20, f"{len(vocab['subtype'])}"),
         ("2 sources", len(vocab["source"]) == 2, f"{len(vocab['source'])}"),
+        # Covariate vocabularies. Sizes are fixed by covariate_join's
+        # normalizers plus the two sentinels, not by what the corpus happens to
+        # contain, so a change here means a normalizer changed or a join broke.
+        ("3 sexes", len(vocab["sex"]) == 3, f"{len(vocab['sex'])}"),
+        ("8 age bins", len(vocab["age"]) == 8, f"{len(vocab['age'])}"),
+        ("6 stages", len(vocab["stage"]) == 6, f"{len(vocab['stage'])}"),
+        ("4 grades", len(vocab["grade"]) == 4, f"{len(vocab['grade'])}"),
+        ("gtex stage/grade all not_applicable",
+         bool((labels.loc[labels["source"] == "gtex", ["stage", "grade"]]
+               == NOT_APPLICABLE).all().all()),
+         "no GTEx row carries a stage or grade"),
     ]
     if images is not None:
         gpc = np.load(config.gene_pixel_channel_path)
@@ -288,7 +300,7 @@ def main():
           f"({(labels['condition'] == 'normal').sum()} normal, "
           f"{(labels['condition'] == 'tumor').sum()} tumor)")
     print(f"  attribute_sizes for the diffusion config: "
-          f"{attribute_sizes(vocab, ('tissue', 'condition', 'subtype'))}")
+          f"{attribute_sizes(vocab, ATTRIBUTES)}")
 
     label = "M1+M2" if images is not None else "M1"
     print("\n" + (f"{label} COMPLETE" if ok else f"{label} GATE FAILED") + "\n")

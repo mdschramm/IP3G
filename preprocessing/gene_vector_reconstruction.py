@@ -78,7 +78,7 @@ def compute_exact_mask(gene_pixel_channel, n_channels):
     For n_channels == 1 every gene is nominally "in the overflow slot" (there's only
     one channel), so this reduces to: exact == the gene's pixel has no collision,
     lossy == it does — i.e. the same singleton/collision split as
-    evaluation.pixel_collision_analysis.count_genes_per_pixel.
+    evaluation.diagnostics.pixel_collision_analysis.count_genes_per_pixel.
 
     Args:
         gene_pixel_channel: (N_genes, 3) int32 — [px, py, ch] per gene

@@ -105,7 +105,7 @@ def edm_sigma_schedule(sigma_max=80.0, sigma_min=0.002, num_steps=40, rho=7):
 def prepare_batch_conditional_edm(X, y, num_classes, dropout_rate=0.15,
                                    P_mean=-2.0, P_std=1.2,
                                    sigma_min=0.002, sigma_max=80.0, sigma_data=0.139,
-                                   attribute_vocab_sizes=None):
+                                   attribute_vocab_sizes=None, uncond_rate=0.0):
     """EDM2 training batch with preconditioning applied in the dataset.
 
     Samples σ from log-normal, forward-diffuses x0, applies c_in/c_skip/c_out
@@ -154,7 +154,7 @@ def prepare_batch_conditional_edm(X, y, num_classes, dropout_rate=0.15,
         # Factorized: y already arrives as [B, A] integer codes, not a one-hot.
         class_labels = tf.cast(y, tf.int32)
         class_labels = apply_factorized_dropout(
-            class_labels, attribute_vocab_sizes, dropout_rate)
+            class_labels, attribute_vocab_sizes, dropout_rate, uncond_rate)
 
     return {
         'X_noisy':      x_in,
@@ -165,47 +165,61 @@ def prepare_batch_conditional_edm(X, y, num_classes, dropout_rate=0.15,
 
 
 def prepare_dataset_conditional_edm(X, y, num_classes, batch_size=32, dropout_rate=0.15,
-                                     shuffle=True, drop_remainder=False, excluded_classes=None,
+                                     shuffle=True, drop_remainder=False,
                                      P_mean=-2.0, P_std=1.2, sigma_min=0.002, sigma_max=80.0,
-                                     sigma_data=0.139, attribute_vocab_sizes=None):
-    """Create tf.data.Dataset for EDM2 conditional training."""
-    if excluded_classes:
-        class_indices = np.argmax(y, axis=-1)
-        keep = np.ones(len(X), dtype=bool)
-        for c in excluded_classes:
-            keep &= (class_indices != c)
-        X = X[keep]
-        y = y[keep]
-        print(f"  Excluded classes {excluded_classes}: {keep.sum():,} / {len(keep):,} samples retained")
+                                     sigma_data=0.139, attribute_vocab_sizes=None,
+                                     uncond_rate=0.0):
+    """Create tf.data.Dataset for EDM2 conditional training.
 
-    # Pin the corpus to the host. With a GPU visible, tf.data materialises a
-    # from_tensor_slices source as a *device* tensor: on the T4 that was a single
-    # 7,193,231,360-byte GPU_0_bfc allocation — exactly N*128*128*16*4, half of the
-    # card's 15GB — leaving too little for activations, and training died in a
-    # GroupNormalization gradient. The samples have to cross to the GPU one batch at
-    # a time, not all at once.
-    with tf.device('/CPU:0'):
-        X_src = tf.constant(X)
-        y_src = tf.constant(y)
+    X may be a real in-memory ndarray or (preferred for a full, large corpus —
+    see diffusion_train.py:_load_training_arrays) a memmap opened via
+    np.load(path, mmap_mode='r'). Either way, gather_np below indexes only the
+    rows needed for the current batch — the corpus is never duplicated in
+    full. This replaces an earlier version that pinned the whole corpus to
+    the host with tf.constant(X): fine when X was small, but for TCGA's
+    10.3GB corpus it meant the caller's array and TF's own tf.constant copy
+    were both resident at once, which peaked at ~24GB and OOM'd a 26GB VM.
+    Measured on a like-for-like 1GB/1024-sample local probe (see
+    local_mem_test/mem_probe.py, CLAUDE.md's TCGA section) at ~65% lower peak
+    memory footprint than the tf.constant version — extrapolated, ~8-10GB
+    instead of ~24GB for the full TCGA corpus.
+    """
+    n = len(X)
+    y_np = np.asarray(y)
+    y_dtype = tf.as_dtype(y_np.dtype)
+    out_shape = tuple(X.shape[1:])
+    label_shape = tuple(y_np.shape[1:])
 
     # Shuffle indices rather than samples. shuffle() over the samples themselves fills
     # its buffer with decoded images (~1MB each here, so a 10k buffer is another ~10GB
     # of host RAM); an int64 index buffer spanning the whole corpus costs ~8 bytes a
     # row and still gives a full reshuffle every epoch.
-    ds = tf.data.Dataset.range(len(X))
+    ds = tf.data.Dataset.range(n)
     if shuffle:
-        ds = ds.shuffle(len(X), reshuffle_each_iteration=True)
+        ds = ds.shuffle(n, reshuffle_each_iteration=True)
     ds = ds.batch(batch_size, drop_remainder=drop_remainder)
 
+    def gather_np(idx):
+        idx_np = idx.numpy()
+        # Fancy-indexing a memmap materializes only the selected rows (here, one
+        # batch's worth) rather than the whole array — this is the actual fix.
+        x_batch = np.ascontiguousarray(X[idx_np], dtype=np.float32)
+        y_batch = np.ascontiguousarray(y_np[idx_np])
+        return x_batch, y_batch
+
     def gather_fn(idx):
-        with tf.device('/CPU:0'):
-            return tf.gather(X_src, idx), tf.gather(y_src, idx)
+        # tf.py_function runs the gather in Python/numpy on the host — no explicit
+        # device pinning needed, unlike the old tf.gather-on-a-tf.constant version.
+        x, lbl = tf.py_function(gather_np, [idx], [tf.float32, y_dtype])
+        x.set_shape([None, *out_shape])
+        lbl.set_shape([None, *label_shape])
+        return x, lbl
 
     def map_fn(x, lbl):
         return prepare_batch_conditional_edm(
             x, lbl, num_classes, dropout_rate,
             P_mean, P_std, sigma_min, sigma_max, sigma_data,
-            attribute_vocab_sizes,
+            attribute_vocab_sizes, uncond_rate,
         )
 
     return ds.map(
@@ -233,8 +247,9 @@ def apply_classifier_free_dropout(class_labels, num_classes, dropout_rate=0.15):
     return tf.where(mask, unconditional_token, class_labels)
 
 
-def apply_factorized_dropout(class_labels, attribute_vocab_sizes, dropout_rate=0.15):
-    """Per-attribute classifier-free dropout.
+def apply_factorized_dropout(class_labels, attribute_vocab_sizes, dropout_rate=0.15,
+                             uncond_rate=0.0):
+    """Per-attribute classifier-free dropout, plus an explicit all-null event.
 
     Each attribute is dropped INDEPENDENTLY rather than as a row. Dropping the
     whole row only ever teaches the model the two endpoints — everything known
@@ -243,25 +258,40 @@ def apply_factorized_dropout(class_labels, attribute_vocab_sizes, dropout_rate=0
     dropout covers all 2^A masks, so any subset of attributes can be nulled at
     inference.
 
-    A consequence worth stating: at dropout_rate=0.1 with A=4, a fully
-    unconditional row appears only 0.1^4 = 1 in 10,000 batches-elements. The
-    all-null score used by plain CFG is therefore reached by generalization
-    across masks, not by memorization of that exact row. This is the standard
-    trade in factorized/compositional guidance and is why the rate should not be
-    pushed much below 0.1 here.
+    WHY uncond_rate EXISTS
+        Independent dropout makes the fully-unconditional row exponentially
+        rare: at dropout_rate=0.1 it is 0.1^A, so 1 in 10^4 at A=4 but 1 in
+        10^8 at A=8 — roughly 96 occurrences across a 30k-step run at A=4, and
+        about one per hundred such runs at A=8. That exact row is the negative
+        side of plain (non-per-attribute) CFG, so leaving it to generalization
+        across masks gets steadily worse as attributes are added. uncond_rate
+        draws it directly: with probability uncond_rate the whole row is
+        nulled, independent of the per-attribute draws.
+
+        Default 0.0 so the flat path and any existing A=4 configuration behave
+        exactly as before; set it explicitly for wide factorized corpora.
 
     Args:
         class_labels: int32 [batch_size, num_attributes] of per-attribute codes.
         attribute_vocab_sizes: list of vocab sizes; null token for attribute a is
             attribute_vocab_sizes[a] (one past the last real code).
         dropout_rate: per-attribute probability of replacing with the null token.
+        uncond_rate: probability of nulling the ENTIRE row, applied after the
+            per-attribute draws and overriding them for that row.
     """
     batch_size = tf.shape(class_labels)[0]
     num_attrs = len(attribute_vocab_sizes)
     null_tokens = tf.constant(list(attribute_vocab_sizes), dtype=class_labels.dtype)
     null_row = tf.broadcast_to(null_tokens[tf.newaxis, :], [batch_size, num_attrs])
     mask = tf.random.uniform([batch_size, num_attrs]) < dropout_rate
-    return tf.where(mask, null_row, class_labels)
+    dropped = tf.where(mask, null_row, class_labels)
+
+    if uncond_rate > 0.0:
+        # [batch, 1] so it broadcasts across attributes: a selected row is
+        # fully nulled regardless of what the per-attribute draws chose.
+        row_mask = tf.random.uniform([batch_size, 1]) < uncond_rate
+        dropped = tf.where(row_mask, null_row, dropped)
+    return dropped
 
 
 def _round_trip_test(data_path=DEFAULT_CONFIG.resized_expressions_path):
