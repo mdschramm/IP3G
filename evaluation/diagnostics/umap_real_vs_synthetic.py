@@ -31,20 +31,45 @@ READING IT
     figure that does not separate interpolation from extrapolation is claiming
     more than it measured.
 
+PAIRED PANELS AND kNN AGREEMENT
+    --paired-panels sex,grade draws one panel per covariate coloured by level,
+    real filled and synthetic hollow, so "synthetic females land on real
+    females" can be read directly. Because a 2-D embedding can mislead, the same
+    question is also answered numerically and written to a JSON beside the PNG.
+    Two measures, because a covariate shift small next to per-sample variation
+    barely moves neighbourhoods even in real data. A linear probe, fitted to real
+    levels and scored on synthetic ones, against real 5-fold CV AUC. And kNN agreement:
+    for each synthetic sample, the fraction of its k nearest REAL neighbours
+    (50-PC space of the standardized gene vectors, not the embedding) that share
+    its level, averaged per level and then across levels. The real->real number
+    on the same space is the referent; the level mix is the chance floor.
+
+    --exclude-chry drops the four chrY genes and every gene correlated above
+    |r|=0.3 with their mean on the real set, the same control the counterfactual
+    gate uses. With chrY in, sex separation is one pixel; without it, it is the
+    distributed signal.
+
 USAGE
     RUN_DATASET=rnaseqdb python -m evaluation.diagnostics.umap_real_vs_synthetic \
         --synthetic-dir output/diffusion/diagnostic/rnaseqdb/covariate_grid_w2
+
+    RUN_DATASET=rnaseqdb python -m evaluation.diagnostics.umap_real_vs_synthetic \
+        --synthetic-dir output/diffusion/diagnostic/rnaseqdb/covariate_grid_w2 \
+        --real-filter tissue=kidney,condition=tumor,subtype=kirc \
+        --panels source --paired-panels sex --exclude-chry --output <png>
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
 import numpy as np
 import pandas as pd
 
+from evaluation.gates.covariate_counterfactual import CHRY_GENES
 from preprocessing.artifact_paths import PreprocessingConfig
 from preprocessing.covariate_join import NOT_APPLICABLE, UNKNOWN
 from preprocessing.gene_vector_reconstruction import (load_reconstruction_artifacts,
@@ -85,6 +110,124 @@ def embed(matrix, method, seed):
     return TSNE(n_components=2, random_state=seed, init="pca").fit_transform(matrix)
 
 
+SENTINELS = (UNKNOWN, NOT_APPLICABLE, "<null>")
+
+
+def chry_exclusion(real_vectors, gene_symbols, threshold=0.3):
+    """Gene mask dropping the chrY genes and their real-data correlates."""
+    keep = np.ones(real_vectors.shape[1], bool)
+    chry = [gene_symbols.index(g) for g in CHRY_GENES if g in gene_symbols]
+    if not chry:
+        return keep, 0
+    score = real_vectors[:, chry].mean(axis=1)
+    x = real_vectors - real_vectors.mean(axis=0)
+    sd = x.std(axis=0)
+    zs = (score - score.mean()) / (score.std() or 1.0)
+    r = np.zeros(real_vectors.shape[1])
+    ok = sd > 0
+    r[ok] = (x[:, ok] * zs[:, None]).mean(axis=0) / sd[ok]
+    keep &= np.abs(r) <= threshold
+    keep[chry] = False
+    return keep, int((~keep).sum())
+
+
+def knn_agreement(real_x, syn_x, real_lv, syn_lv, k=15, n_pcs=50, seed=0):
+    """Fraction of each synthetic sample's k nearest real neighbours sharing its
+    level, balanced across levels, against the real->real figure on the same space."""
+    from sklearn.decomposition import PCA
+    from sklearn.neighbors import NearestNeighbors
+
+    rmask = ~np.isin(real_lv, SENTINELS)
+    smask = ~np.isin(syn_lv, SENTINELS)
+    levels = sorted(set(real_lv[rmask]) & set(syn_lv[smask]))
+    if len(levels) < 2 or rmask.sum() <= k:
+        return None
+    r, s = real_x[rmask], syn_x[smask]
+    rl, sl = real_lv[rmask], syn_lv[smask]
+    mu, sd = r.mean(axis=0), r.std(axis=0)
+    sd[sd == 0] = 1.0
+    pca = PCA(n_components=min(n_pcs, len(r) - 1, r.shape[1]), random_state=seed)
+    r_p = pca.fit_transform((r - mu) / sd)
+    s_p = pca.transform((s - mu) / sd)
+    nn = NearestNeighbors(n_neighbors=k + 1).fit(r_p)
+
+    def balanced(idx_rows, own):
+        hit = (rl[idx_rows] == own[:, None]).mean(axis=1)
+        per = {lv: float(hit[own == lv].mean()) for lv in levels if (own == lv).any()}
+        return per, float(np.mean(list(per.values())))
+
+    _, idx = nn.kneighbors(r_p)
+    real_per, real_bal = balanced(idx[:, 1:], rl)          # drop self
+    _, idx = nn.kneighbors(s_p, n_neighbors=k)
+    keep = np.isin(sl, levels)
+    syn_per, syn_bal = balanced(idx[keep], sl[keep])
+    share = {lv: float((rl == lv).mean()) for lv in levels}
+    return {"k": k, "n_pcs": int(pca.n_components_), "levels": levels,
+            "n_real": int(len(rl)), "n_synthetic": int(keep.sum()),
+            "synthetic_balanced": syn_bal, "real_balanced": real_bal,
+            "chance_balanced": float(np.mean(list(share.values()))),
+            "synthetic_vs_real_ratio": syn_bal / real_bal if real_bal else None,
+            "synthetic_per_level": syn_per, "real_per_level": real_per,
+            "real_level_share": share}
+
+
+def linear_probe(real_x, syn_x, real_lv, syn_lv, seed=0):
+    """Train on real, score on synthetic: macro one-vs-rest AUC of a logistic model
+    fitted to the real levels, applied to the synthetic samples' requested levels.
+    The real 5-fold CV AUC on the same genes is the referent. kNN asks whether the
+    level dominates a sample's neighbourhood, which a small shift never does; this
+    asks whether synthetic samples move along the direction that separates real ones."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import StratifiedKFold, cross_val_predict
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    rmask, smask = ~np.isin(real_lv, SENTINELS), ~np.isin(syn_lv, SENTINELS)
+    levels = sorted(set(real_lv[rmask]) & set(syn_lv[smask]))
+    if len(levels) < 2:
+        return None
+    rmask &= np.isin(real_lv, levels)
+    smask &= np.isin(syn_lv, levels)
+    counts = [int((real_lv[rmask] == lv).sum()) for lv in levels]
+    if min(counts) < 5:
+        return None
+    model = make_pipeline(StandardScaler(), LogisticRegression(C=0.01, max_iter=2000))
+
+    def auc(y, prob):
+        if len(levels) == 2:
+            return float(roc_auc_score(y == levels[1], prob[:, 1]))
+        return float(roc_auc_score(y, prob, multi_class="ovr", labels=levels))
+
+    cv = StratifiedKFold(n_splits=min(5, min(counts)), shuffle=True, random_state=seed)
+    real_cv = auc(real_lv[rmask], cross_val_predict(model, real_x[rmask], real_lv[rmask],
+                                                    cv=cv, method="predict_proba"))
+    model.fit(real_x[rmask], real_lv[rmask])
+    trts = auc(syn_lv[smask], model.predict_proba(syn_x[smask]))
+    return {"levels": levels, "real_cv_auc": real_cv, "train_real_test_synthetic_auc": trts,
+            "n_real": int(rmask.sum()), "n_synthetic": int(smask.sum())}
+
+
+def paired_scatter(ax, coords, n_real, real_lv, syn_lv, field, method):
+    """Real filled, synthetic hollow, one colour per level; sentinels grey."""
+    import matplotlib.pyplot as plt
+    levels = sorted(set(real_lv) | set(syn_lv), key=lambda v: (v in SENTINELS, v))
+    cmap = plt.get_cmap("tab10")
+    for i, lv in enumerate(levels):
+        colour = "0.75" if lv in SENTINELS else cmap(i % 10)
+        r = np.flatnonzero(real_lv == lv)
+        sy = n_real + np.flatnonzero(syn_lv == lv)
+        if len(r):
+            ax.scatter(coords[r, 0], coords[r, 1], s=6, color=colour,
+                       label=f"real {lv} ({len(r)})")
+        if len(sy):
+            ax.scatter(coords[sy, 0], coords[sy, 1], s=22, facecolors="none",
+                       edgecolors=[colour], linewidths=0.8,
+                       label=f"synthetic {lv} ({len(sy)})")
+    ax.set_title(f"{method.upper()} — {field}: real (filled) vs synthetic (hollow)")
+    ax.legend(fontsize=6, markerscale=1.5, loc="best", framealpha=0.8)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -103,6 +246,13 @@ def main():
                         "real set is spread over the whole corpus, so a single-cell "
                         "synthetic grid is compared against mostly-unrelated tissues "
                         "and 'do synthetic samples land on real ones' cannot be read.")
+    p.add_argument("--paired-panels", default="",
+                   help="covariates to draw as real-filled / synthetic-hollow panels "
+                        "and score by kNN agreement, e.g. sex,grade")
+    p.add_argument("--exclude-chry", action="store_true",
+                   help="drop the chrY genes and their |r|>0.3 correlates before "
+                        "embedding and kNN")
+    p.add_argument("--knn-k", type=int, default=15)
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
 
@@ -143,8 +293,14 @@ def main():
         np.asarray(syn_images, dtype=np.float32), gpc, scales)
 
     genes = np.arange(real_vectors.shape[1])
+    n_dropped = 0
+    if args.exclude_chry:
+        symbols = [str(g) for g in np.load(config.gene_symbols_path, allow_pickle=True)]
+        keep, n_dropped = chry_exclusion(real_vectors, symbols)
+        genes = genes[keep]
+        print(f"  --exclude-chry: dropped {n_dropped} genes (chrY + |r|>0.3 correlates)")
     if args.max_genes and args.max_genes < len(genes):
-        genes = np.arange(0, len(genes), int(np.ceil(len(genes) / args.max_genes)))
+        genes = genes[::int(np.ceil(len(genes) / args.max_genes))]
     stacked = np.vstack([real_vectors[:, genes], syn_vectors[:, genes]])
 
     print(f"  real {real_vectors.shape[0]} + synthetic {syn_vectors.shape[0]} "
@@ -156,6 +312,8 @@ def main():
     # One row per panel field; "source" is the real/synthetic panel itself.
     panels = [f for f in args.panels.split(",")
               if f == "source" or f in real_frame.columns]
+    paired = [f for f in args.paired_panels.split(",") if f and f in real_frame.columns]
+    panels += [f"paired:{f}" for f in paired]
     extrapolated = (syn_frame["extrapolated"].to_numpy()
                     if "extrapolated" in syn_frame.columns
                     else np.zeros(len(syn_frame), bool))
@@ -167,6 +325,13 @@ def main():
 
     for ax, field in zip(axes.ravel(), panels):
         plt.sca(ax)
+        if field.startswith("paired:"):
+            name = field.split(":", 1)[1]
+            syn_lv = (syn_frame[name].to_numpy().astype(str) if name in syn_frame.columns
+                      else np.array(["<null>"] * len(syn_frame)))
+            paired_scatter(ax, coords, n_real, real_frame[name].to_numpy().astype(str),
+                           syn_lv, name, args.method)
+            continue
         if field == "source":
             labels = np.array(["real"] * n_real + ["synthetic"] * len(syn_frame))
         else:
@@ -208,6 +373,38 @@ def main():
     os.makedirs(os.path.dirname(out), exist_ok=True)
     fig.savefig(out, dpi=150, bbox_inches="tight")
     print(f"  wrote {out}")
+
+    if paired:
+        # kNN uses ALL kept genes, not the --max-genes thinning the embedding needs.
+        all_genes = np.arange(real_vectors.shape[1])
+        if args.exclude_chry:
+            all_genes = all_genes[keep]
+        report = {"synthetic_dir": args.synthetic_dir, "real_filter": args.real_filter,
+                  "exclude_chry": args.exclude_chry, "genes_dropped": n_dropped,
+                  "n_genes": int(len(all_genes)), "covariates": {}}
+        for name in paired:
+            if name not in syn_frame.columns:
+                continue
+            res = knn_agreement(real_vectors[:, all_genes], syn_vectors[:, all_genes],
+                                real_frame[name].to_numpy().astype(str),
+                                syn_frame[name].to_numpy().astype(str),
+                                k=args.knn_k, seed=args.seed)
+            probe = linear_probe(real_vectors[:, all_genes], syn_vectors[:, all_genes],
+                                 real_frame[name].to_numpy().astype(str),
+                                 syn_frame[name].to_numpy().astype(str), seed=args.seed)
+            report["covariates"][name] = {"knn": res, "linear_probe": probe}
+            if res:
+                print(f"  kNN {name}: synthetic {res['synthetic_balanced']:.3f}  "
+                      f"real->real {res['real_balanced']:.3f}  "
+                      f"chance {res['chance_balanced']:.3f}")
+            if probe:
+                print(f"  probe {name}: train-real/test-synthetic AUC "
+                      f"{probe['train_real_test_synthetic_auc']:.3f}  "
+                      f"real CV AUC {probe['real_cv_auc']:.3f}")
+        json_path = os.path.splitext(out)[0] + "_knn.json"
+        with open(json_path, "w") as fh:
+            json.dump(report, fh, indent=2)
+        print(f"  wrote {json_path}")
     return 0
 
 

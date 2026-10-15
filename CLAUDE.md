@@ -352,7 +352,30 @@ RUN_DATASET=rnaseqdb python -m evaluation.gates.covariate_counterfactual \
 # now pinned; --method tsne avoids the new dependency.
 RUN_DATASET=rnaseqdb python -m evaluation.diagnostics.umap_real_vs_synthetic \
     --synthetic-dir output/diffusion/diagnostic/rnaseqdb/covariate_grid_w2
+# --paired-panels: real filled / synthetic hollow per level, plus a <png>_knn.json with
+# kNN agreement and a train-real/test-synthetic linear probe (real CV AUC as referent).
+# --exclude-chry drops the chrY genes and their |r|>0.3 correlates first.
+RUN_DATASET=rnaseqdb python -m evaluation.diagnostics.umap_real_vs_synthetic \
+    --synthetic-dir output/diffusion/diagnostic/rnaseqdb/covariate_grid_w2 \
+    --real-filter tissue=kidney,condition=tumor,subtype=kirc \
+    --paired-panels sex,grade --exclude-chry --output <png>
 ```
+
+#### Running a variant without overwriting the canonical results
+
+Every gate writes fixed names, so a second replica, split or checkpoint needs these:
+
+- `diffusion_train` refuses a fresh run into a `checkpoint_dir` that already holds
+  `diffusion_model_*.weights.h5`; use `--scratch-dir` (or `--overwrite` deliberately).
+- `generate_synthetic_replica` refuses an `--output-dir` holding a different replica
+  (it used to "start over", destroying it); `--restart` overwrites.
+- `ClassiferSmall --run-dir NAME` puts weights/metrics/plots in a subdirectory.
+- `tstr_report --metrics-dir <variant> --real-metrics-dir <canonical> --out-suffix X`
+  reuses canonical real rows, and refuses rows whose `split` disagrees.
+- `decoded_tstr`, `synthetic_fidelity` and `covariate_counterfactual` take `--out-suffix`.
+  `decoded_tstr` reads the split record beside the checkpoint named in the replica's
+  `progress.json`, so a `--scratch-dir` model (e.g. the donor split) verifies correctly.
+- `load_model` reads `norm_constants.json` beside the checkpoint first.
 
 **The counterfactual's "shared noise" must be seeded through TensorFlow.** The sampler
 draws with `tf.random.normal`, which `np.random.seed` does not touch; the gate's first

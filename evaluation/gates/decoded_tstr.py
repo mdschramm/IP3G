@@ -141,6 +141,9 @@ def main():
     p.add_argument("--tstr-max-iter", type=int, default=300)
     p.add_argument("--skip-diagnostics", action="store_true")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out-suffix", default="",
+                   help="appended to the output JSON name, so a variant replica does not "
+                        "overwrite the canonical decoded_tstr_<tag>.json")
     args = p.parse_args()
 
     dcfg = get_config(args.mode)
@@ -156,8 +159,18 @@ def main():
     print(f"  replica    : {args.synthetic_dir}")
 
     # ---- split, verified against what the trainer actually used -------------
+    # The split record lives beside the checkpoint the replica was generated
+    # from, which its progress.json names. config['checkpoint_dir'] is only the
+    # fallback: a --scratch-dir model (the donor split) is not there.
+    record_dir = dcfg["checkpoint_dir"]
+    progress_path = os.path.join(args.synthetic_dir, "progress.json")
+    if os.path.exists(progress_path):
+        ckpt = json.load(open(progress_path)).get("checkpoint")
+        if ckpt and os.path.isdir(os.path.dirname(ckpt)):
+            record_dir = os.path.dirname(ckpt)
+    print(f"  split from : {record_dir}")
     frame, train_idx, test_idx = resolve_split(
-        config, config, args.split, dcfg["checkpoint_dir"])
+        config, config, args.split, record_dir)
 
     syn_path = os.path.join(args.synthetic_dir, "resized_expressions.npy")
     syn_images = np.load(syn_path, mmap_mode="r")
@@ -314,7 +327,8 @@ def main():
         "tstr": tstr, "distribution": dist,
         "ceiling_m35": ceiling, "vinas_reference": VINAS,
     }
-    path = os.path.join(out_dir, f"decoded_tstr_{config.tag}.json")
+    path = os.path.join(out_dir, f"decoded_tstr_{config.tag}"
+                                 f"{'_' + args.out_suffix if args.out_suffix else ''}.json")
     json.dump(payload, open(path, "w"), indent=2)
     print(f"\nWrote {path}")
 

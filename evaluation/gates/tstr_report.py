@@ -101,6 +101,13 @@ def main():
     p.add_argument("--metrics-dir", default=None,
                    help="where the classifier_small_metrics_*.json live "
                         "(default: the classifier output dir for this RUN_MODE/RUN_DATASET)")
+    p.add_argument("--real-metrics-dir", default=None,
+                   help="where the REAL-trained rows live (default: --metrics-dir). Lets a "
+                        "variant run that only produced synthetic rows reuse the canonical "
+                        "real rows")
+    p.add_argument("--out-suffix", default="",
+                   help="appended to tstr_report_<tag>.json so a variant table does not "
+                        "overwrite the canonical one")
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--height", type=int, default=128)
     p.add_argument("--channels", type=int, default=16)
@@ -109,11 +116,13 @@ def main():
     config = PreprocessingConfig(args.width, args.height, args.channels,
                                  dataset=DEFAULT_CONFIG.dataset)
     metrics_dir = args.metrics_dir or model_output_dir("classifier")
+    real_metrics_dir = args.real_metrics_dir or metrics_dir
 
     print("=" * 86)
     print(f"M6 — TRAIN ON SYNTHETIC, TEST ON REAL — {config.dataset} — {config.tag}")
     print("=" * 86)
-    print(f"  metrics: {metrics_dir}\n")
+    print(f"  metrics: {metrics_dir}")
+    print(f"  real   : {real_metrics_dir}\n")
 
     header = f"  {'row':<30} {'ours AUC':<18} {'ours F1 (macro)':<18} {'Viñas AUC':<10} {'Viñas F1':<10}"
     print(header)
@@ -121,7 +130,8 @@ def main():
 
     collected, missing = {}, []
     for attribute, kind in ROWS:
-        path, data = load_metrics(metrics_dir, attribute, kind)
+        path, data = load_metrics(real_metrics_dir if kind == "real" else metrics_dir,
+                                  attribute, kind)
         reference = vinas_row(attribute, kind)
         v_auc, v_auc_s, v_f1, v_f1_s = reference if reference else (None, None, None, None)
         v_auc_s_, v_f1_s_ = (f"{v_auc:<10.4f}", f"{v_f1:<10.4f}") if reference else (f"{'—':<10}", f"{'—':<10}")
@@ -134,7 +144,7 @@ def main():
             continue
         mean, std = data["mean"], data["std"]
         collected[f"{attribute}_{kind}"] = {
-            "source": path, "n_runs": data.get("n_runs"),
+            "source": path, "split": data.get("split"), "n_runs": data.get("n_runs"),
             "n_train": data.get("n_train"), "n_val": data.get("n_val"),
             "ours": {"auc": mean["auc"], "auc_std": std["auc"],
                      "f1_macro": mean["f1_macro"], "f1_macro_std": std["f1_macro"],
@@ -144,6 +154,13 @@ def main():
         }
         print(f"  {label:<30} {fmt(mean['auc'], std['auc']):<18} "
               f"{fmt(mean['f1_macro'], std['f1_macro']):<18} {v_auc_s_} {v_f1_s_}")
+
+    # Every row must come from the same partition: a donor-split synthetic row
+    # beside a vinas-split real row would report a "gap" that is partly the leak.
+    splits = {row["split"] for row in collected.values()}
+    if len(splits) > 1:
+        raise SystemExit("rows disagree on split: " + ", ".join(
+            f"{k}={v['split']}" for k, v in collected.items()))
 
     # The cost of the generator, within our own pipeline. This is the number the
     # table exists to produce; the cross-pipeline columns are context for it.
@@ -172,27 +189,34 @@ def main():
                   f"baseline AUC={row['baseline']['auc']:.4f} F1={row['baseline']['f1_macro']:.4f}")
 
     print("\n  Caveats — these apply to every row above:")
-    print("    · donor leakage: the vinas split does not group by donor; 571 donors appear")
-    print("      on both sides. Inherent to the reference procedure, inflates all rows.")
+    leak_free = splits == {"donor"}
+    if leak_free:
+        print("    · donor split: no donor appears on both sides (leak-free rerun).")
+    else:
+        print("    · donor leakage: the vinas split does not group by donor; 571 donors appear")
+        print("      on both sides. Inherent to the reference procedure, inflates all rows.")
     print("    · encoding: 0.072% of genes lost to pixel collisions before any model (M3.5).")
     print("    · sigma_data was measured over the full corpus, not the train split alone.")
     print("    · their classifier is an MLP over gene vectors; ours is a CNN over images.")
 
     out_dir = config.evaluation_dir
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"tstr_report_{config.tag}.json")
+    out_path = os.path.join(out_dir, f"tstr_report_{config.tag}"
+                                     f"{'_' + args.out_suffix if args.out_suffix else ''}.json")
     with open(out_path, "w") as fh:
         json.dump({"dataset": config.dataset, "tag": config.tag,
+                   "split": next(iter(splits), None),
+                   "metrics_dir": metrics_dir, "real_metrics_dir": real_metrics_dir,
                    "rows": collected, "missing": missing,
                    "vinas_reference": {f"{a}_{k}": dict(zip(("auc", "auc_std", "f1", "f1_std"), v))
                                        for (a, k), v in VINAS.items()},
                    "encoding_ceiling": ceiling,
-                   "caveats": {"shared_donors": 571,
+                   "caveats": {"shared_donors": 0 if leak_free else 571,
                                "lossy_gene_fraction": 0.00072,
                                "sigma_data_scope": "full corpus"}}, fh, indent=2)
     print(f"\n  saved {out_path}")
     if missing:
-        print(f"  MISSING {len(missing)} of 4 rows: {', '.join(missing)}")
+        print(f"  MISSING {len(missing)} of {len(ROWS)} rows: {', '.join(missing)}")
 
 
 def read_ceiling(config):

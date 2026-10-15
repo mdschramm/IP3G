@@ -236,11 +236,17 @@ def main():
                         "synthetic-trained runs do not overwrite each other")
     p.add_argument("--max-samples", type=int, default=None,
                    help="cap sample count for LOCAL smoke tests only")
+    p.add_argument("--run-dir", default=None,
+                   help="subdirectory of the classifier output dir for weights, metrics "
+                        "and plots, so a variant run (another replica, another split) "
+                        "never overwrites or mixes with the canonical rows")
     args = p.parse_args()
     suffix = f"_{args.out_suffix}" if args.out_suffix else ""
 
     config = PreprocessingConfig(args.width, args.height, args.channels, dataset=RUN_DATASET)
     out_dir = model_output_dir("classifier")
+    if args.run_dir:
+        out_dir = os.path.join(out_dir, args.run_dir)
     os.makedirs(out_dir, exist_ok=True)
 
     if args.attribute:

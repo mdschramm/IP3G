@@ -182,7 +182,12 @@ def load_model(config, checkpoint_path):
         keras.mixed_precision.set_global_policy(policy)
         print("  Mixed precision: float16 compute / float32 variables")
 
-    norm_path = os.path.join(config['checkpoint_dir'], 'norm_constants.json')
+    # Prefer the constants written beside THESE weights: a --scratch-dir run (e.g. the
+    # donor-split model) trains on a different subset, and config['checkpoint_dir']
+    # would hand it the canonical run's constants instead.
+    norm_path = os.path.join(os.path.dirname(os.path.abspath(checkpoint_path)), 'norm_constants.json')
+    if not os.path.exists(norm_path):
+        norm_path = os.path.join(config['checkpoint_dir'], 'norm_constants.json')
     if os.path.exists(norm_path):
         diffusion_utils.load_norm_constants(norm_path)
         print(f"  Normalization constants: min={diffusion_utils.DATA_MIN:.6f}, max={diffusion_utils.DATA_MAX:.6f}")

@@ -56,6 +56,7 @@ from classifer.training_data import make_split
 from diffusion.diffusion_config import get_config
 from diffusion.diffusion_edm_sample import generate_conditioned_batch
 from diffusion.diffusion_model import build_unet
+import diffusion.diffusion_utils as diffusion_utils
 from evaluation import vinas_metrics as vm
 from preprocessing.artifact_paths import PreprocessingConfig
 from preprocessing.gene_vector_reconstruction import reconstruct_gene_vectors
@@ -110,6 +111,9 @@ def main():
     p.add_argument("--skip-bound", action="store_true")
     p.add_argument("--tstr-max-iter", type=int, default=300)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out-suffix", default="",
+                   help="appended to the output JSON name, so a variant run (e.g. full "
+                        "test split, another checkpoint) does not overwrite the canonical one")
     args = p.parse_args()
 
     dcfg = get_config(args.mode)
@@ -148,6 +152,13 @@ def main():
 
     # ---- generate composition-matched synthetic images ---------------------
     print(f"\n[1] Generating {len(test_idx)} synthetic samples")
+    # Built directly (fp32), not through load_model (which switches to mixed
+    # precision), so numbers stay comparable with earlier M5 runs. The decode
+    # constants are read from beside the checkpoint, as load_model does.
+    norm_path = os.path.join(os.path.dirname(os.path.abspath(args.checkpoint)), "norm_constants.json")
+    if os.path.exists(norm_path):
+        diffusion_utils.load_norm_constants(norm_path)
+        print(f"  norm consts: {norm_path}")
     model = build_unet(dcfg)
     model.load_weights(args.checkpoint)
     images = generate_conditioned_batch(
@@ -258,7 +269,8 @@ def main():
                       "vinas_bound_s_dist": VINAS_BOUND_S_DIST,
                       "vinas_bound_s_dend": VINAS_BOUND_S_DEND},
     }
-    path = os.path.join(out_dir, f"synthetic_fidelity_{config.tag}_w{args.guidance_scale:.1f}.json")
+    path = os.path.join(out_dir, f"synthetic_fidelity_{config.tag}_w{args.guidance_scale:.1f}"
+                        f"{'_' + args.out_suffix if args.out_suffix else ''}.json")
     with open(path, "w") as fh:
         json.dump(payload, fh, indent=2)
     print(f"\n  Saved {path}\n")

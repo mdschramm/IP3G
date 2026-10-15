@@ -9,6 +9,7 @@ Implements:
 - Learning rate scheduling
 """
 
+import glob
 import os
 import argparse
 import numpy as np
@@ -1308,6 +1309,13 @@ Examples:
              "whose conditioning either visibly works or visibly does not."
     )
     parser.add_argument(
+        '--overwrite',
+        action='store_true',
+        help='Allow a fresh (non --resume) run into a checkpoint_dir that already holds '
+             'diffusion_model_*.weights.h5. Without it the run refuses, so a new training '
+             'run can never replace the checkpoint every downstream result was built on.'
+    )
+    parser.add_argument(
         '--scratch-dir',
         type=str,
         default=None,
@@ -1328,6 +1336,15 @@ Examples:
     if args.scratch_dir:
         config['checkpoint_dir'] = os.path.join(args.scratch_dir, 'checkpoints')
         config['sample_dir'] = os.path.join(args.scratch_dir, 'samples')
+
+    if not args.resume and not args.overwrite:
+        existing = sorted(glob.glob(os.path.join(config['checkpoint_dir'], 'diffusion_model_*.weights.h5')))
+        if existing:
+            raise SystemExit(
+                f"{config['checkpoint_dir']} already holds {len(existing)} checkpoint(s) "
+                f"(e.g. {os.path.basename(existing[-1])}). A fresh run would overwrite them. "
+                "Use --scratch-dir for a new run, --resume to continue, or --overwrite."
+            )
 
     # Train
     train(config, resume_from=args.resume)

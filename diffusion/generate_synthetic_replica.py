@@ -109,7 +109,8 @@ def main():
     p.add_argument("--max-samples", type=int, default=None,
                    help="bounded probe: evenly spaced within the train split")
     p.add_argument("--restart", action="store_true",
-                   help="ignore any progress.json and regenerate from row 0")
+                   help="overwrite whatever replica is in --output-dir and regenerate "
+                        "from row 0 (without it, a mismatched run refuses)")
     args = p.parse_args()
 
     config = get_config(args.mode)
@@ -166,7 +167,21 @@ def main():
             start = int(prior.get("done", 0))
             print(f"  Resuming at row {start}/{n}")
         else:
-            print("  progress.json does not match this run's parameters — starting over")
+            # Refuse rather than start over: the default output dir is keyed only on
+            # guidance, so a different checkpoint at the same w lands on an existing
+            # replica, and "starting over" would silently destroy it.
+            differs = {k: (prior.get(k), v) for k, v in signature.items() if prior.get(k) != v}
+            raise SystemExit(
+                f"{out_dir} holds a different replica (checkpoint={prior.get('checkpoint')}, "
+                f"w={prior.get('guidance_scale')}, done={prior.get('done')}). Differs in: "
+                f"{', '.join(differs) or 'missing array'}. Pass a fresh --output-dir, or "
+                "--restart to overwrite it."
+            )
+    elif not args.restart and os.path.exists(array_path):
+        raise SystemExit(
+            f"{array_path} exists with no progress.json to say what it is. Pass a fresh "
+            "--output-dir, or --restart to overwrite it."
+        )
 
     print(f"  Output: {out_dir}")
     print(f"  Array : {np.prod(shape) * 4 / 1e9:.1f} GB at {shape}")
