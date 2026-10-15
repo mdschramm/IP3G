@@ -77,6 +77,15 @@ def resolve_split(config, pcfg, mode, checkpoint_dir):
     return frame, train_idx, test_idx
 
 
+def _checkpoint_stat(path):
+    """[size, mtime] of the weights file, or None if it does not exist (probes)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [st.st_size, int(st.st_mtime)]
+
+
 def write_sidecars(out_dir, frame, attribute_sizes, pcfg, take):
     """labels.csv + one y_<attr>.npy per attribute, sliced to the generated rows.
 
@@ -159,6 +168,11 @@ def main():
         "n": n, "split": args.split, "guidance_scale": args.guidance_scale,
         "num_steps": args.num_steps, "checkpoint": os.path.abspath(args.checkpoint),
         "shape": list(shape),
+        # The path alone does not identify the weights: the canonical
+        # checkpoints/ path held the A=4 model when synthetic_w1/ was built and
+        # holds A=8 now, so a path-only signature would call that replica
+        # "complete" for the new model. Size + mtime tell the files apart.
+        "checkpoint_stat": _checkpoint_stat(args.checkpoint),
     }
     start = 0
     if os.path.exists(progress_path) and not args.restart:
