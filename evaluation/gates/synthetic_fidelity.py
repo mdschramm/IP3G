@@ -130,15 +130,22 @@ def main():
     print(f"  guidance   : w={args.guidance_scale}   ODE steps={args.num_steps}")
 
     # ---- held-out split ----------------------------------------------------
-    frame = pd.read_csv(config.labels_path)
     if attribute_sizes:
+        frame = pd.read_csv(config.labels_path)
         codes = load_label_codes(config, attribute_sizes)
         strat = {"tissue": np.load(config.y_attribute_path("tissue")),
                  "condition": np.load(config.y_attribute_path("condition"))}
     else:
-        one_hot = np.load(config.labels_path.replace("labels.csv", dcfg["label_file"]))
+        # Flat corpora (GTEx, TCGA) ship no labels.csv; synthesise the minimum
+        # make_split needs, as ClassiferSmall does, plus a `tissue` column so the
+        # TSTR loop below has a label to train on.
+        one_hot = np.load(os.path.join(config.artifact_dir, dcfg["label_file"]))
         codes = one_hot.argmax(axis=1).astype(np.int32)
         strat = {"tissue": one_hot}
+        frame = (pd.read_csv(config.labels_path) if os.path.exists(config.labels_path)
+                 else pd.DataFrame({"sample_id": [f"S{i}" for i in range(len(codes))]}))
+        if "tissue" not in frame.columns:
+            frame["tissue"] = codes
     _, test_idx = make_split(strat, frame, mode=args.split)
     test_idx = np.sort(test_idx)
     if args.max_samples and args.max_samples < len(test_idx):
@@ -209,16 +216,23 @@ def main():
         for attr in args.attributes.split(","):
             if attr not in labels.columns:
                 continue
-            y = pd.factorize(labels[attr], sort=True)[0]
-            counts = np.bincount(y)
-            n_classes = int((counts > 0).sum())
-            # Two separate requirements, both of which a bounded --max-samples run
-            # can break: every class needs 2 members to be splittable at all, and
+            y_all = pd.factorize(labels[attr], sort=True)[0]
+            # Every class needs 2 members to be splittable at all. A class with
+            # one member in the slice (a bounded --max-samples run, or GTEx's
+            # n=4-9 tissues, which a stratified test side holds once) is dropped
+            # from this attribute's TSTR and recorded, rather than voiding it.
+            counts = np.bincount(y_all)
+            rare = np.flatnonzero((counts > 0) & (counts < 2))
+            rows = np.flatnonzero(~np.isin(y_all, rare))
+            y = pd.factorize(y_all[rows], sort=True)[0]
+            n_classes = int(y.max() + 1) if len(y) else 0
+            if len(rare):
+                print(f"    {attr:<10} dropping {len(rare)} class(es) with 1 sample in this slice")
             # sklearn additionally needs the test side to be at least n_classes
             # wide to place one of each. Skip rather than crash — a bounded run is
             # checking the plumbing, and TSTR is not the part being checked.
-            if n_classes < 2 or counts[counts > 0].min() < 2:
-                print(f"    {attr:<10} skipped — a class has <2 samples in this slice")
+            if n_classes < 2:
+                print(f"    {attr:<10} skipped — fewer than 2 classes with >=2 samples")
                 continue
             if int(len(y) * 0.25) < n_classes:
                 print(f"    {attr:<10} skipped — {len(y)} samples cannot give a "
@@ -226,11 +240,13 @@ def main():
                 continue
             tr, te = train_test_split(np.arange(len(y)), test_size=0.25,
                                       random_state=1, stratify=y)
-            got = vm.tstr_scores(b_s[tr], y[tr], a_s[te], y[te],
+            syn_x, real_x = b_s[rows], a_s[rows]
+            got = vm.tstr_scores(syn_x[tr], y[tr], real_x[te], y[te],
                                  seed=args.seed, max_iter=args.tstr_max_iter)
-            base = vm.tstr_scores(a_s[tr], y[tr], a_s[te], y[te],
+            base = vm.tstr_scores(real_x[tr], y[tr], real_x[te], y[te],
                                   seed=args.seed, max_iter=args.tstr_max_iter)
-            tstr[attr] = {"synthetic": got, "real_baseline": base}
+            tstr[attr] = {"synthetic": got, "real_baseline": base,
+                          "n_classes": n_classes, "dropped_singleton_classes": len(rare)}
             print(f"    {attr:<10} synthetic AUC={got['mean']['auc']:.4f} "
                   f"F1={got['mean']['f1_macro']:.4f}")
             print(f"    {'':<10} baseline  AUC={base['mean']['auc']:.4f} "
