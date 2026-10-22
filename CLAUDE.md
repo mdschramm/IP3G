@@ -162,16 +162,19 @@ existing GTEx checkpoint stays loadable. `class_labels` is `[B]` on the flat pat
 on the factorized one; the model keeps the same four inputs either way.
 
 **Guidance scale (`--guidance-scale` / `w` in CFG sampling) does not transfer between GTEx and
-RNAseqDB** — each conditioning scheme needs its own empirically-verified value, not a shared
-default. RNAseqDB's factorized 15-way tissue conditioning found `w=1.0` optimal via a guidance
-sweep on γ-distributional and TSTR metrics (M5). GTEx's flat 54-way conditioning is the
-opposite: `w=3.0` is optimal, and dropping to `w=1.0` (the RNAseqDB-tuned value) *regresses*
-GTEx fidelity from 88.3%/95.4% (all classes / the 50 originally-trained classes) to 77.9%/84.1%
-— worse on every one of the 50 trained tissues, concentrated in GTEx's closely-related tissue
-clusters (10 separately-labeled brain regions, colon/esophagus subtypes) that need *more* CFG
-sharpening to stay separable than RNAseqDB's coarser 15-tissue partition does. Re-verify
-guidance scale empirically for any new corpus or conditioning scheme rather than assuming a
-previously-tuned value carries over — see `diffusion/ARCHITECTURE.md` §6 for the full writeup.
+RNAseqDB.** `w` trades per-sample class fidelity against population match, so each corpus and
+each metric family needs its own measured value, not a shared default. RNAseqDB's factorized
+15-way tissue conditioning found `w=1.0` best on γ-distributional and TSTR metrics (M5). A
+six-point GTEx sweep (w ∈ {1, 1.5, 2, 3, 4, 5}, fine-tuned checkpoint) found the following:
+- fidelity rises from 79.9% to 91.8%, almost all of it in the 13 brain regions (54% → 85%;
+  other tissues 88% → 94%);
+- TSTR macro-F1 falls from 0.781 to 0.618 and S_dist from 0.802 to 0.758, both at an
+  accelerating rate beyond `w=2`;
+- there is no memorization (NN ratio ≥ 1) and no collapse.
+
+GTEx stays at `w=3.0` for the IP3G comparison, which is a per-prompt fidelity metric; for
+synthetic training data prefer `w≈2`. Re-run a sweep on *both* metric families for any new
+corpus or conditioning scheme. See `diffusion/ARCHITECTURE.md` §6 for the table.
 
 ```bash
 # bounded local probe — mmap + evenly-spaced gather, so the 9.6GB array is never resident

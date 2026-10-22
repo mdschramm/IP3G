@@ -406,25 +406,59 @@ amplifying the guidance signal through the c_out scaling factor.
 
 ### Guidance scale is not a universal constant
 
-The optimal guidance scale `w` differs between this repo's two corpora and does not transfer —
-confirmed empirically, not assumed. GTEx (`diffusion_config.py`'s flat `num_classes=54`
-conditioning path) uses `w=3.0`; RNAseqDB (the factorized multi-attribute path, §2's
-`class_labels: [B, A]` case) uses `w=1.0`, found via a guidance sweep on γ-distributional and
-TSTR metrics (see `CLAUDE.md`'s M5 milestone). Applying RNAseqDB's `w=1.0` to the GTEx model
-*regresses* mean Axis-2 fidelity from 88.3%/95.4% (all 54 classes / the 50 originally-trained
-classes) to 77.9%/84.1% — every one of the 50 trained tissues scored the same or worse, with the
-largest drops concentrated in GTEx's closely-related tissue clusters: all ~10 separately-labeled
-brain regions and the colon/esophagus subtypes. E.g. Brain–Cerebellum 85%→34%,
-Esophagus–Muscularis 90%→39%, Brain–Frontal Cortex (BA9) 85%→35%, Brain–Cortex 85%→37%.
+`w` trades per-sample class fidelity against population match, and the right point on that
+trade-off depends on both the corpus and the metric. GTEx (`diffusion_config.py`'s flat
+`num_classes=54` conditioning path) is reported at `w=3.0`; RNAseqDB (the factorized
+multi-attribute path, §2's `class_labels: [B, A]` case) at `w=1.0`, chosen by a sweep on
+γ-distributional and TSTR metrics (see `CLAUDE.md`'s M5 milestone).
 
-Likely mechanism: GTEx's flat 54-way softmax packs many biologically similar sub-tissue classes
-close together in the learned representation (ten separate brain regions alone) and needs more
-CFG sharpening to keep them separable at generation time. RNAseqDB's factorized conditioning
-partitions tissue far more coarsely (15 tissues) and never had that separability pressure, so a
-lower `w` there recovers sample diversity without a fidelity cost. **Takeaway for any future
-corpus or conditioning scheme**: re-run a guidance sweep rather than reusing a value tuned
-elsewhere — the effect direction (higher `w` helping vs. hurting) can flip entirely between
-conditioning schemes, not just its magnitude.
+**GTEx sweep (2026-10-19).** The fine-tuned GTEx EMA checkpoint
+(`finetune_excluded`, run `20260913_162004`) was scored at six values of `w`, 40 Heun steps.
+Per-class fidelity uses 100 samples per class and the frozen real-data CNN. γ and TSTR come
+from `evaluation/gates/synthetic_fidelity.py`, composition-matched to the 1,963-sample
+stratified test slice. γ uses a seeded 18,000-gene subset (identical at every `w`), and TSTR
+is an MLP(64,64), 5 runs, on 51 tissues (3 single-sample classes dropped).
+
+| `w` | fidelity, all 54 | trained 50 | 13 brain | other 41 | γ S_dist | γ S_dend | TSTR macro-F1 | TSTR AUC | NN ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| 1.0 | 79.9% | 83.5% | 54.2% | 88.0% | **0.802** | 0.313 | **0.781** | **0.994** | 1.03 |
+| 1.5 | 83.8% | 86.7% | 61.8% | 90.8% | 0.802 | 0.321 | 0.774 | 0.992 | 1.01 |
+| 2.0 | 86.2% | 89.0% | 68.0% | 92.0% | 0.798 | 0.343 | 0.770 | 0.991 | 1.02 |
+| 3.0 | 88.9% | 91.5% | 76.5% | 92.9% | 0.788 | 0.317 | 0.731 | 0.986 | 1.03 |
+| 4.0 | 90.9% | 93.5% | 83.3% | 93.2% | 0.775 | 0.375 | 0.652 | 0.982 | 1.06 |
+| 5.0 | **91.8%** | **94.3%** | **85.3%** | **93.9%** | 0.758 | 0.315 | 0.618 | 0.977 | 1.12 |
+
+The reference rows are a real-vs-real bound of S_dist 0.938 ± 0.018 and S_dend 0.274 ± 0.028.
+A real-trained TSTR on the same slice scores macro-F1 0.900 and AUC 0.997.
+
+- **Fidelity rises monotonically, with shrinking returns.** It gains +6.3 points from `w` 1→2,
+  +2.7 from 2→3, +1.9 from 3→4 and +0.9 from 4→5.
+- **The gain is almost all brain.** The 13 brain regions gain 31 points (Putamen 14→94%,
+  Hippocampus 43→98%); the other 41 tissues gain 6. Guidance cannot rescue classes the model
+  never separated: Substantia nigra stays at 12–21%, Cervix–Ectocervix at 0–3% and
+  Esophagus–GE junction at 18–25% at every `w`.
+- **Population metrics fall monotonically, with growing cost.** TSTR F1 loses 0.011 from
+  1→2, 0.039 from 2→3, 0.079 from 3→4 and 0.034 from 4→5. Per fidelity point gained, that is
+  0.002, 0.014, 0.041 and 0.036 F1. S_dist is flat to `w=2` and then falls 0.045 by `w=5`.
+  S_dend has no trend; its spread is within one bound s.d.
+- **No memorization or collapse.** The nearest-neighbour ratio stays ≥ 1 and rises at high
+  `w`, so high-`w` samples sit farther from the training data. The median intra-class
+  diversity ratio stays in 0.95–0.98.
+- **Caveat.** This checkpoint trained on the whole corpus, so absolute S_dist and TSTR are
+  optimistic. Comparisons across `w` remain fair because every `w` shares the same leak.
+
+**Reading.** Guidance costs population match on both corpora (RNAseqDB S_dist 0.953→0.943 from
+`w` 1→2). What differs is what it buys. RNAseqDB's 15 coarse tissues are already separable at
+`w=1`, so guidance is pure cost there. GTEx's flat 54-way softmax packs 13 brain sub-regions
+close together, and guidance is what separates them. `w=3.0` stays the GTEx reporting point
+for the IP3G comparison, because that comparison is a per-prompt fidelity metric. It sits
+past the cheap part of the curve (`w≤2`), whose TSTR is within noise of `w=1`, and before
+the steep part (`w≥4`). For synthetic training data, prefer `w≈2`.
+
+The earlier two-point check on the pre-rebalancing checkpoint agrees with this sweep. It scored
+`w=3.0` at 88.3%/95.4% (all 54 / trained 50) and `w=1.0` at 77.9%/84.1%. **For any new corpus
+or conditioning scheme, re-run the sweep on both metric families** rather than reusing a value
+tuned elsewhere. Per-`w` CSVs and M5 JSONs: `gs://mark-ip3g-data/output/evaluation/guidance_sweep/`.
 
 ---
 
