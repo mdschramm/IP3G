@@ -26,6 +26,64 @@ USAGE
     RUN_DATASET=rnaseqdb python -m explorer.server \
         --checkpoint <dir>/diffusion_model_ema.weights.h5 \
         --layout-dir <dir-with-VM-gene_pixel_channel/mask/scales> --replica none
+
+REQUIREMENTS (everything a machine needs before this server will start)
+    Paths are relative to the repo root (/app in the container). Every input below
+    is backed up at gs://mark-ip3g-data/<same path>; explorer/ (generated sets) is
+    not, unless synced. On the VM, run_remote bind-mounts
+    $HOME/output/preprocessing (read-only) and $HOME/output/diffusion/diagnostic
+    (writable) into /app/output, so a new VM needs both trees under $HOME/output:
+
+        gsutil -m cp -r gs://mark-ip3g-data/output/preprocessing/rnaseqdb \\
+            $HOME/output/preprocessing/
+        gsutil -m cp -r gs://mark-ip3g-data/output/diffusion/diagnostic/rnaseqdb/checkpoints \\
+            gs://mark-ip3g-data/output/diffusion/diagnostic/rnaseqdb/synthetic_A8_w1 \\
+            $HOME/output/diffusion/diagnostic/rnaseqdb/
+
+    Software
+        the repo's diffusion/, preprocessing/, evaluation/ and explorer/ packages,
+        the dataexplr conda env (TensorFlow 2.16, numpy, pandas, scikit-learn,
+        matplotlib), and explorer/requirements.txt (fastapi, uvicorn). The ip3g
+        Docker image has all of it. RUN_DATASET=rnaseqdb, defaulted below. A GPU is
+        optional; CPU and Metal work, slowly. Measured on the T4: ~4.2 GB GPU memory,
+        0.84 s/sample at batch 32, w=1.
+
+    Model: output/diffusion/diagnostic/rnaseqdb/checkpoints/  (--checkpoint)
+        diffusion_model_ema.weights.h5   75 MB   the A=8 EMA weights
+        norm_constants.json              read beside the checkpoint; without it
+                                         samples stay in [0, 1], not data units
+        split_indices.npz                optional: the vinas train/test split column
+
+    Real corpus and layout: output/preprocessing/rnaseqdb/
+        attribute_vocab.json             attribute levels; fixes the embedding tables
+        labels.csv                       the 9,147 real label rows
+        y_<attr>.npy                     one-hot labels: tissue, condition, subtype,
+                                         source, sex, age, stage, grade
+        data.npy                664 MB   real gene vectors [9147, 18154], held in RAM
+        gene_symbols.npy
+        gene_pixel_channel.npy           gene -> (row, col, channel)
+        channel_scales.npy               per-channel normalisation, for decoding
+        pixel_occupancy_mask.npy         which pixels carry genes
+        sigma_data.json                  EDM sigma_data the model was trained with
+        resized_expressions.npy  9.6 GB  optional: real images, memory-mapped; without
+                                         it real samples have no image page
+
+        RESTORE THESE FROM GCS; NEVER REBUILD THEM. The gene -> pixel layout comes
+        from a t-SNE run that does not reproduce: the chrY genes sit at (36,69) in
+        the layout this checkpoint was trained on and at (38,70) in a rebuilt one.
+        A checkpoint decoded through the wrong layout returns wrong genes and raises
+        nothing. Check gene_pixel_channel.npy has md5 bEEdEdwwghDo9oD9faJ5hQ==
+        (`gsutil hash -m <gs path>`, `openssl md5 -binary <file> | base64`).
+
+    Replica (optional; --replica none skips it):
+    output/diffusion/diagnostic/rnaseqdb/synthetic_A8_w1/
+        resized_expressions.npy  7.2 GB  memory-mapped
+        labels.csv
+        progress.json                    w, and the checkpoint [size, mtime] it came from
+
+    Writable: output/diffusion/diagnostic/rnaseqdb/explorer/
+        generated sets, replica jobs, and _cache/: the replica decoded to gene
+        vectors (~0.5 GB, held in RAM). Rebuilt in about 2 minutes if missing.
 """
 
 from __future__ import annotations
