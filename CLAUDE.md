@@ -14,6 +14,7 @@ Pipeline: GTEx raw data → preprocessing → image representation → GAN or di
 | `classifer/` | `Classifier.py` | Tissue-type classifier (intentional typo — leave as-is, all imports match) |
 | `diffusion/` | `diffusion_train.py` | EDM2 (Karras et al.) U-Net training; `diffusion_edm_sample.py` for inference — see `diffusion/ARCHITECTURE.md` for full model details |
 | `evaluation/` | `evaluation.py` | Accuracy, confidence, mAP metrics on trained models. Recurring validation gates live in `evaluation/gates/`, one-off investigative scripts in `evaluation/diagnostics/` — see `evaluation/evaluation_and_validation.md` for which to run against which type of training run |
+| `explorer/` | `control.py` (laptop), `server.py` (VM) | Interactive UI for the RNAseqDB A=8 model: on-the-fly generation, real-vs-synthetic t-SNE, per-sample image + gene-vector pages, VM on/off and live container logs — see "Explorer" below |
 
 ## Data Flow
 
@@ -384,7 +385,10 @@ Every gate writes fixed names, so a second replica, split or checkpoint needs th
 draws with `tf.random.normal`, which `np.random.seed` does not touch; the gate's first
 version seeded only NumPy, so every arm got fresh noise, cosines were pulled toward 0 and
 norm ratios inflated by a ~20-unit noise floor. Results from before the fix are kept as
-`*_unsharednoise.json` and should not be cited. The gate now also records `norm_syn`,
+`*_unsharednoise.json` and should not be cited. (`set_seed` also clears TF's kernel cache,
+so each arm now rebuilds the compiled sampler step once — seconds against minutes per arm.
+New code should pass `seed=` to `generate_conditioned_batch` instead; see "Sampling speed"
+under Explorer.) The gate now also records `norm_syn`,
 `norm_real`, both noise floors and a noise-corrected cosine per contrast — a ratio alone
 cannot distinguish "learned the axis and compresses it" from "moves a constant step".
 
@@ -414,6 +418,83 @@ landmark forces a bad coverage/balance trade) and race (86.6% coverage, strong l
 the signal is largely genetic-ancestry eQTL structure and needs framing this pass does
 not attempt).
 
+
+## Explorer (interactive RNAseqDB generation and comparison)
+
+Two processes. `explorer/server.py` runs **on the VM** in an `ip3g-explorer` container. It
+keeps the following loaded:
+- the real corpus (`data.npy`, about 0.7 GB)
+- the `synthetic_A8_w1` replica, decoded once to `[6860, 18154]` and cached under
+  `output/diffusion/diagnostic/rnaseqdb/explorer/_cache/`
+- the A=8 EMA checkpoint
+
+`explorer/control.py` runs **on the laptop** and needs no TensorFlow. It serves the UI at
+`http://127.0.0.1:8700`, starts and stops the VM, launches containers through `run_remote`,
+holds an SSH tunnel to the server's port (8765), and streams `docker logs -f` into the page.
+
+```bash
+pip install -r explorer/requirements.txt          # fastapi + uvicorn; the Docker image installs it too
+python -m explorer.control                        # opens the browser
+# then on the Control page: Start VM -> Prepare VM -> Start server -> Open tunnel
+```
+
+- **The server port is published on the VM's loopback only** (`-p 127.0.0.1:8765:8765`) and
+  reached through the tunnel. It is never exposed publicly. `run_remote` takes an optional
+  `DOCKER_EXTRA_ARGS` for this, so the canonical mount list is not copied.
+- **Generated sets** go to `output/diffusion/diagnostic/rnaseqdb/explorer/<name>/` in the replica
+  format: `resized_expressions.npy`, `labels.csv`, `y_<attr>.npy`, plus `decoded_genes.npy` and a
+  `manifest.json` recording w, steps, seed and the checkpoint `[size, mtime]`. `--synthetic-dir`
+  gates and `umap_real_vs_synthetic` read them unchanged.
+  - *Grid* mode reuses `generate_covariate_grid.build_grid`: unspecified attributes get the null
+    token.
+  - *Match real* mode copies all eight attributes from real rows matching a filter.
+  - Generation passes `seed=` to the sampler, which draws each row's starting noise statelessly
+    from (seed, row index). Re-running a seed reproduces the set byte for byte, verified on
+    Metal, and batch size does not change which noise a row gets. Sets made before 2026-12-09
+    used global-seed noise; their manifests have no `noise` key.
+- **Sampling speed.** Every sample costs 79 network calls (40 Heun steps) whatever its size. The
+  sampler compiles each step with `tf.function` and skips the unconditional CFG half at w=1,
+  where `F_u + w(F_c - F_u)` is just `F_c`. Measured on the T4 on 2026-12-09:
+
+  | request | before | after |
+  |---|---|---|
+  | 1-2 samples, w=1 | ~80 s | 7 s |
+  | 2 samples, w=2 | — | 14 s |
+  | batch 32, w=1 | 1.94 s/sample | 0.84 s/sample |
+  | batch 32, w=2 | 1.94 s/sample | 1.64 s/sample |
+
+  The server's warm-up stage takes 65 s on the T4. Outputs match the old sampler to about
+  2e-3 (values average 0.35), and chrY still separates sex. Two traps cost more than the
+  sampler itself:
+  - `tf.random.set_seed` clears TF's kernel cache, so the next call rebuilds the compiled step
+    (15.6 s on Metal). Code that samples repeatedly in one process should pass `seed=` instead.
+    `generate_synthetic_replica` never seeds, so it gets the full speedup.
+  - The compiled step is specialized per batch shape on first use (~30 s on Metal). The
+    explorer pads every chunk to batch 8 or 32 and compiles both during a "sampler warm-up"
+    startup stage. Metal holds only about two variants before they evict each other, so do not
+    add more shapes.
+- **The full-replica button** launches `generate_synthetic_replica` as a separate `ip3g-replica`
+  container into `explorer/replica_<name>`. Relaunching with the same settings resumes it. Both
+  containers set `TF_FORCE_GPU_ALLOW_GROWTH=true` so they can share the T4.
+- **t-SNE** fits one embedding over all sources together, using only *exact* genes
+  (`compute_exact_mask`). Real rows come straight from `data.npy`, while synthetic rows are
+  decoded, and the collision-averaged overflow genes are approximate only on the decoded side.
+  Tissues are shown one panel each rather than as 15 colours, because a scatter keeps at most
+  three colours distinguishable. Colour encodes the source (real / up to two synthetic sets),
+  shape encodes tumor/normal, and fill encodes real versus synthetic.
+- **Local dev without the VM.** The laptop's RNAseqDB layout is not the model's (see M7, chrY
+  pixel). Copy the checkpoint, `norm_constants.json` and `split_indices.npz` from
+  `gs://mark-ip3g-data/output/diffusion/diagnostic/rnaseqdb/checkpoints/` into a directory, and
+  assemble a layout dir: `output/talk_figures/vm_artifacts/rnaseqdb/*.npy` plus the VM's
+  `sigma_data.json`. Then run:
+  ```bash
+  RUN_DATASET=rnaseqdb python -m explorer.server --checkpoint <dir>/diffusion_model_ema.weights.h5 \
+      --layout-dir <layout-dir> --replica none --replica-root <scratch>
+  ```
+  The server warns that the two layouts differ. Synthetic sets are decoded with the model's
+  layout, and real images are displayed with their own. On Metal the warm-up stage takes about
+  2 minutes, and a request of up to 8 samples at w=1 takes about 50 s once warm (90 s for the
+  first). Metal keeps evicting the compiled variants, so it gains far less than the T4 should.
 
 ## Running Remotely (Tesla T4 on GCP)
 

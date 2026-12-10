@@ -101,13 +101,15 @@ run_remote_preprocess() {
 # Run model training container (preprocessing :ro, model output dirs writable, RUN_MODE=remote)
 # Usage: run_remote [script_name]
 # Example: run_remote "diffusion/diffusion_train.py --mode remote"
+# DOCKER_EXTRA_ARGS adds docker-run flags without copying the mount list below, e.g.
+# the explorer's port publish: DOCKER_EXTRA_ARGS="-p 127.0.0.1:8765:8765" (explorer/control.py)
 run_remote() {
     local script="${1:-}"
     echo "Running docker image (detached) on $INSTANCE_NAME"
     local gpu_flag=""
     if [ "${USE_GPU:-false}" = "true" ]; then gpu_flag="--gpus all"; fi
     local name="${CONTAINER_NAME:-ip3g}"
-    gcloud compute ssh $INSTANCE_NAME --zone=$GCLOUD_INSTANCE_ZONE --command="sudo docker run --pull=always --rm -d --name $name $gpu_flag \
+    gcloud compute ssh $INSTANCE_NAME --zone=$GCLOUD_INSTANCE_ZONE --command="sudo docker run --pull=always --rm -d --name $name $gpu_flag ${DOCKER_EXTRA_ARGS:-} \
         -e RUN_MODE=remote \
         -e RUN_DATASET=${RUN_DATASET:-gtex} \
         -v $GCLOUD_MOUNT_POINT/GTEX_phenotype:/app/GTEX_phenotype:ro \

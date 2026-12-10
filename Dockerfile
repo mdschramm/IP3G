@@ -44,6 +44,15 @@ FROM base${USE_REMOTE_BASE:+-remote} AS runtime
 WORKDIR /app
 ENV PYTHONPATH=/app
 
+# Explorer web stack (explorer/server.py). Installed here rather than in environment.yml
+# so the fast remote-base build path picks it up without rebuilding the conda base;
+# placed before the code COPYs so code changes don't re-run it. The env's own
+# interpreter is named explicitly: SHELL is `bash -lc`, whose login profile puts
+# the conda BASE python first, so a bare `pip` installs where nothing imports it.
+COPY explorer/requirements.txt /tmp/explorer-requirements.txt
+RUN /opt/conda/envs/${CONDA_ENV_NAME}/bin/python -m pip install --no-cache-dir \
+        -r /tmp/explorer-requirements.txt
+
 # Copy Python code last so changes don't invalidate dependency layers
 COPY *.py /app/
 COPY requirements.txt /app/
@@ -52,6 +61,7 @@ COPY evaluation/ /app/evaluation/
 COPY gan/ /app/gan/
 COPY classifer/ /app/classifer/
 COPY diffusion/ /app/diffusion/
+COPY explorer/ /app/explorer/
 # Pinned third-party metric implementation (Vinas et al.) used by the
 # encoding-fidelity gate and the synthetic-vs-real comparison.
 COPY external/ /app/external/
