@@ -7,4 +7,4 @@ Steps:
 2. The container name is `$ARGUMENTS` if provided, otherwise `ip3g`.
 3. Tell the user Ctrl+C stops tailing but leaves the container running.
 
-If the container isn't found, suggest running `gcloud compute ssh mark-test-instance --zone=us-central1-b --command="sudo docker ps"` to see what's running.
+If the container isn't found, suggest running `source gcloud_helpers && gcloud compute ssh $INSTANCE_NAME --zone=$GCLOUD_INSTANCE_ZONE --command="sudo docker ps"` to see what's running.

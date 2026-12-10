@@ -558,7 +558,11 @@ and train-step code path instead of a hand-estimated one.
   import in this repo is package-qualified and `PYTHONPATH=/app` resolves them, so nothing
   needs the script dir on the path. Locally, run modules with `python -m` (as the docs do) and
   the same shadowing never arises.
-- `VM_OUTPUT_BASE='$HOME/output'` in `gcloud_helpers` uses **single quotes** intentionally — prevents local `$HOME` expansion so `$HOME` resolves to `/home/mschramm` on the VM.
+- `VM_OUTPUT_BASE` in `gcloud_helpers` is the **absolute** path `/home/mschramm/output`, overridable from
+  the environment. It used to be `'$HOME/output'`, expanded on the VM, which resolved to the home of
+  whoever ran `gcloud compute ssh`. A collaborator logging in under their own account would then
+  have mounted their own empty home instead of the data. Every container runs under `sudo`, so any
+  user can read it.
 - Shell state (e.g. `conda activate dataexplr`) does not persist across separate non-interactive tool invocations in some automation contexts (including Claude Code's Bash tool). When commands run each in their own subshell, prefer the explicit interpreter path — `~/miniconda3/envs/dataexplr/bin/python` — over relying on activation.
 
 ## What to Ignore

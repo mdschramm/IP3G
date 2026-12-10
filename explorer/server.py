@@ -31,14 +31,17 @@ REQUIREMENTS (everything a machine needs before this server will start)
     Paths are relative to the repo root (/app in the container). Every input below
     is backed up at gs://mark-ip3g-data/<same path>; explorer/ (generated sets) is
     not, unless synced. On the VM, run_remote bind-mounts
-    $HOME/output/preprocessing (read-only) and $HOME/output/diffusion/diagnostic
-    (writable) into /app/output, so a new VM needs both trees under $HOME/output:
+    $VM_OUTPUT_BASE/preprocessing (read-only) and $VM_OUTPUT_BASE/diffusion/diagnostic
+    (writable) into /app/output. VM_OUTPUT_BASE is set in gcloud_helpers
+    (/home/mschramm/output), so a new VM needs both trees under it:
 
-        gsutil -m cp -r gs://mark-ip3g-data/output/preprocessing/rnaseqdb \\
-            $HOME/output/preprocessing/
-        gsutil -m cp -r gs://mark-ip3g-data/output/diffusion/diagnostic/rnaseqdb/checkpoints \\
+        B=/home/mschramm/output     # = VM_OUTPUT_BASE
+        sudo mkdir -p $B/preprocessing $B/diffusion/diagnostic/rnaseqdb
+        sudo gsutil -m cp -r gs://mark-ip3g-data/output/preprocessing/rnaseqdb \\
+            $B/preprocessing/
+        sudo gsutil -m cp -r gs://mark-ip3g-data/output/diffusion/diagnostic/rnaseqdb/checkpoints \\
             gs://mark-ip3g-data/output/diffusion/diagnostic/rnaseqdb/synthetic_A8_w1 \\
-            $HOME/output/diffusion/diagnostic/rnaseqdb/
+            $B/diffusion/diagnostic/rnaseqdb/
 
     Software
         the repo's diffusion/, preprocessing/, evaluation/ and explorer/ packages,

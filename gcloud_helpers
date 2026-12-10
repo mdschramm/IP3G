@@ -13,7 +13,11 @@ GCLOUD_INSTANCE_ZONE="us-central1-b" # check this  for new instance
 GCSFUSE_REPO="gcsfuse-jammy"  # Ubuntu 22.04 (Jammy Jellyfish) # check this  for new instance
 GCS_BUCKET_NAME="mark-ip3g-data"
 GCLOUD_MOUNT_POINT="/mnt/gcs/mark-ip3g-data"
-VM_OUTPUT_BASE='$HOME/output'  # single quotes: defers $HOME expansion to VM shell
+# Absolute, not $HOME/output: $HOME on the VM is the home of whoever ssh'd in, so a
+# second person's commands would mount their own empty home instead of the data.
+# Containers run under sudo, so any user can read it. Override for a VM laid out
+# differently, e.g. VM_OUTPUT_BASE=/srv/ip3g/output.
+VM_OUTPUT_BASE="${VM_OUTPUT_BASE:-/home/mschramm/output}"
 USE_GPU=true
 
 NVIDIA_CONTAINER_TOOLKIT_VERSION="1.18.0-1"

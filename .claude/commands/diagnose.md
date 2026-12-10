@@ -5,7 +5,7 @@ The diagnostic config (`--mode diagnostic`) uses channels=[128,256,512,512], mix
 Steps:
 1. Source `gcloud_helpers` inline. Ask the user if preprocessing data needs to be pulled first (`pull_preprocessing_from_gcs`).
 2. Ensure the diagnostic output directories exist on the VM:
-   `source gcloud_helpers && gcloud compute ssh mark-test-instance --zone=us-central1-b --command="sudo mkdir -p \$HOME/output/diffusion/diagnostic/checkpoints \$HOME/output/diffusion/diagnostic/samples"`
+   `source gcloud_helpers && gcloud compute ssh $INSTANCE_NAME --zone=$GCLOUD_INSTANCE_ZONE --command="sudo mkdir -p /home/mschramm/output/diffusion/diagnostic/checkpoints /home/mschramm/output/diffusion/diagnostic/samples"` (the `VM_OUTPUT_BASE` set in `gcloud_helpers`)
 3. Start the diagnostic training run (detached):
    `source gcloud_helpers && run_remote "diffusion/diffusion_train.py --mode diagnostic"`
 4. Stream logs via Monitor — run the underlying `gcloud compute ssh ... sudo docker logs -f --tail 300 ip3g` as a background Bash task. Watch for "Training complete!" in the output.
