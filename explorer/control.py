@@ -80,6 +80,7 @@ class Controller:
         self.vars = helper_vars()
         self.log = ActionLog()
         self.action = None            # name of the running action, if any
+        self.closing = threading.Event()  # set on Ctrl+C; the event streams end on it
         self.action_lock = threading.Lock()
         self.tunnel: subprocess.Popen | None = None
         self._vm_cache = (0.0, None)
@@ -339,7 +340,7 @@ def create_app(ctl: Controller) -> FastAPI:
     async def actions_stream(request: Request, since: int = 0):
         async def events():
             seq = since
-            while not await request.is_disconnected():
+            while not ctl.closing.is_set() and not await request.is_disconnected():
                 for s, ts, line in ctl.log.since(seq):
                     seq = s
                     yield f"id: {s}\ndata: {json.dumps({'t': ts, 'line': line})}\n\n"
@@ -359,20 +360,26 @@ def create_app(ctl: Controller) -> FastAPI:
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
             try:
                 yield f"data: {json.dumps({'line': f'[streaming {name}]'})}\n\n"
-                while True:
+                idle = 0.0
+                while not ctl.closing.is_set():
                     try:
-                        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
+                        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=0.5)
                     except asyncio.TimeoutError:
-                        if await request.is_disconnected():
-                            break
-                        yield ": keepalive\n\n"
+                        idle += 0.5
+                        if idle >= 15:
+                            idle = 0.0
+                            if await request.is_disconnected():
+                                break
+                            yield ": keepalive\n\n"
                         continue
+                    idle = 0.0
                     if not raw:
                         break
                     # tqdm redraws with \r; keep only the latest frame of each line.
                     line = raw.decode(errors="replace").rstrip("\n").split("\r")[-1]
                     yield f"data: {json.dumps({'line': line})}\n\n"
-                yield f"data: {json.dumps({'line': f'[log stream ended: exit {await proc.wait()}]'})}\n\n"
+                if not ctl.closing.is_set():
+                    yield f"data: {json.dumps({'line': f'[log stream ended: exit {await proc.wait()}]'})}\n\n"
             finally:
                 if proc.returncode is None:
                     proc.terminate()
@@ -402,7 +409,22 @@ def main():
 
     if not args.no_browser:
         threading.Timer(1.0, webbrowser.open, args=(f"http://127.0.0.1:{args.port}",)).start()
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+    print(f"IP3G explorer control at http://127.0.0.1:{args.port} (Ctrl+C to stop)", flush=True)
+    # The page holds Server-Sent Event streams (action log, docker logs) open for as long
+    # as it is open, and uvicorn's graceful shutdown waits for responses to finish, so
+    # Ctrl+C used to hang with the socket already closed. The signal now also sets
+    # ctl.closing, which ends both streams within half a second; the 2 s timeout is the
+    # backstop. The shutdown hook then closes the tunnel.
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port,
+                                           log_level="warning", timeout_graceful_shutdown=2))
+    handle_exit = server.handle_exit
+
+    def on_signal(sig, frame):
+        ctl.closing.set()
+        handle_exit(sig, frame)
+
+    server.handle_exit = on_signal
+    server.run()
 
 
 if __name__ == "__main__":
