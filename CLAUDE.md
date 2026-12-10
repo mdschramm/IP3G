@@ -460,6 +460,18 @@ python -m explorer.control                        # opens the browser
     warns when asked for more samples than match, since rows then repeat. The t-SNE form shows
     samples per tissue for each ticked source, mutes tissues a source has none of, and disables
     a fourth source.
+- **Covariate comparison** (t-SNE page, second tab). Real samples are compared with the replica
+  named first in `--replica`, and only that replica. One cell (tissue · condition · subtype) is
+  split into two groups of one covariate (sex, age, stage or grade), e.g. kirc female vs male or
+  brca stage I vs III + IV. An optional "more filters" section holds other attributes fixed.
+  - `/api/compare/meta` sends both datasets' labels as facet codes once per visit, so the counts
+    panel shows every group's real and replica size, and the points the plot will hold, before
+    anything runs.
+  - The embedding is fitted on the cell alone (chrY excluded by default for sex). Beside it:
+    real 5-fold CV AUC (the ceiling), train-real/test-replica AUC, and kNN group agreement,
+    reusing `umap_real_vs_synthetic`'s `linear_probe` and `knn_agreement`.
+  - Nothing is generated here; the replica already holds every cell at about 75% of the real
+    count, because it copies the train split's labels.
   - Generation passes `seed=` to the sampler, which draws each row's starting noise statelessly
     from (seed, row index). Re-running a seed reproduces the set byte for byte, verified on
     Metal, and batch size does not change which noise a row gets. Sets made before 2026-12-09

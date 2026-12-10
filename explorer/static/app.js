@@ -3,7 +3,7 @@
    the explorer API on the VM through the SSH tunnel (S.api, CORS-enabled). */
 
 // Must match API_VERSION in explorer/server.py; see the comment there.
-const API_VERSION = 2;
+const API_VERSION = 3;
 const S = {
   api: "http://localhost:8765/api",
   vocab: null,
@@ -208,6 +208,7 @@ const routes = [
   [/^#\/datasets\/([^/]+)$/, renderDataset],
   [/^#\/generate$/, renderGenerate],
   [/^#\/tsne$/, renderTsne],
+  [/^#\/tsne\/compare$/, renderCompare],
   [/^#\/sample\/([^/]+)\/(\d+)(?:\/(genes))?$/, renderSample],
 ];
 function route() {
@@ -720,7 +721,7 @@ async function renderTsne() {
   const prev = S.tsne?.request;
   const defaults = prev || { sources: ["real", ...(synth[0] ? [synth[0].id] : [])], tissues: ["kidney", "lung", "breast"],
     condition: "both", max_per_source: 1500, perplexity: 30, exclude_chry: false, seed: 0 };
-  view().innerHTML = `
+  view().innerHTML = `${tsneTabs("overview")}
   <div class="card">
     <h2>Real vs synthetic t-SNE</h2>
     <h3>Tissues</h3>
@@ -937,6 +938,293 @@ function drawTsne() {
     const cd = ev.points?.[0]?.customdata;
     if (cd) location.hash = `#/sample/${encodeURIComponent(cd[0])}/${cd[1]}`;
   });
+}
+
+/* =====================================================================
+   t-SNE · covariate comparison (real vs the replica, within one cell)
+   ===================================================================== */
+const tsneTabs = (active) => `<div class="tabs">
+  <a href="#/tsne" class="${active === "overview" ? "active" : ""}">Tissue overview</a>
+  <a href="#/tsne/compare" class="${active === "compare" ? "active" : ""}">Covariate comparison</a></div>`;
+const SENTINEL_LEVELS = ["unknown", "not_applicable"];
+const LEVEL_ORDER = { grade: ["low", "high"] };   // vocab order is alphabetical; grade reads low -> high
+const SMALL_GROUP = 20;
+
+// Rows of one dataset's facet table matching every condition {attr: value}, tallied
+// by one attribute's level. A condition value the dataset never holds matches nothing.
+function tally(F, conds, by) {
+  const col = (n) => F.codes[F.attributes.indexOf(n)];
+  const lev = (n) => F.levels[F.attributes.indexOf(n)];
+  const checks = Object.entries(conds).filter(([, v]) => v).map(([n, v]) => [col(n), lev(n).indexOf(v)]);
+  const b = col(by), bl = lev(by), out = {};
+  for (let r = 0; r < F.n; r++) {
+    if (checks.some(([c, want]) => c[r] !== want)) continue;
+    out[bl[b[r]]] = (out[bl[b[r]]] || 0) + 1;
+  }
+  return out;
+}
+
+async function renderCompare() {
+  // Fetched once per visit: every real and replica row's labels as facet codes, so
+  // every count below is computed in the page, instantly, before anything runs.
+  const M = await api("/compare/meta");
+  const realAttrs = facetAttrs(M.real);
+  const order = realAttrs.map((a) => a.name).filter((n) => n !== "split");
+  const levelsOf = (name) => realAttrs.find((a) => a.name === name).levels;
+  const f = S.compare?.form || { cell: { tissue: "kidney", condition: "tumor", subtype: "kirc" }, covariate: "sex",
+    groups: null, filters: {}, real_split: "all", exclude_chry: true, perplexity: 30, max_per_group: 500, seed: 0 };
+  view().innerHTML = `${tsneTabs("compare")}
+  <div class="grid2">
+    <div class="card">
+      <h2>Compare one covariate within a cell</h2>
+      <p class="small muted">Real samples against the <code>${esc(M.replica)}</code> replica, inside one tissue · condition · subtype
+        cell, split into two groups of one covariate. The embedding is fitted on this cell alone. Options show real / replica counts.</p>
+      <h3>Cell</h3>
+      <div class="attr-grid" id="c-cell">${M.cell.map((n) => `<label>${esc(n)}</label><select data-cell="${esc(n)}"></select><span></span>`).join("")}</div>
+      <h3>Covariate and groups</h3>
+      <div class="row"><label>covariate <select id="c-cov"></select></label></div>
+      <div id="c-groups"></div>
+      <details id="c-more"><summary>More filters <span class="small muted" id="c-more-note">(off: hold other attributes fixed)</span></summary>
+        <div class="attr-grid" id="c-filters" style="margin-top:8px"></div></details>
+      <h3>Real samples</h3>
+      <div class="row">${["all", "train", "test"].map((v) => `<label class="inline"><input type="radio" name="c-split" value="${v}" ${f.real_split === v ? "checked" : ""}> ${v === "all" ? "all" : `${v} split`}</label>`).join("")}
+        <span class="small muted">the replica copies the train split's labels, so train is the like-for-like comparison</span></div>
+      <h3>Options</h3>
+      <div class="row">
+        <label class="inline" title="drop the 4 chrY genes and every gene with |r|>0.3 to them: otherwise sex separates on one pixel"><input type="checkbox" id="c-chry" ${f.exclude_chry ? "checked" : ""}> exclude chrY</label>
+        <label>perplexity <input id="c-perp" type="number" value="${f.perplexity}"></label>
+        <label>max per group <input id="c-cap" type="number" value="${f.max_per_group}"></label>
+        <label>seed <input id="c-seed" type="number" value="${f.seed}"></label>
+      </div>
+      <div class="row"><button id="c-run" class="primary">Run comparison</button><span class="small muted" id="c-run-note"></span></div>
+      <div id="c-status" class="small"></div>
+    </div>
+    <div class="card"><h2>Samples in this comparison</h2><div id="c-counts" class="small"></div></div>
+  </div>
+  <div class="card" id="c-plot-card" hidden>
+    <div class="legend" id="c-legend"></div>
+    <div id="c-plot"></div>
+    <div id="c-metrics" class="small"></div>
+    <p class="small muted">Click a point to open that sample. Grey points in each panel are the other side, for reference.</p>
+  </div>`;
+
+  let groups = f.groups;           // {A: [levels], B: [levels]}
+  let chryTouched = false;
+  $("#c-chry").onchange = () => { chryTouched = true; };
+
+  const readForm = () => {
+    const cell = Object.fromEntries($$("[data-cell]").map((s) => [s.dataset.cell, s.value]));
+    const filters = Object.fromEntries($$("[data-filter]").map((s) => [s.dataset.filter, s.value]).filter(([, v]) => v));
+    return { cell, covariate: $("#c-cov").value, groups, filters,
+      real_split: $("input[name=c-split]:checked").value, exclude_chry: $("#c-chry").checked,
+      perplexity: parseFloat($("#c-perp").value), max_per_group: parseInt($("#c-cap").value, 10),
+      seed: parseInt($("#c-seed").value, 10) };
+  };
+
+  const update = (init) => {
+    const cur = init || readForm();
+    const cov = cur.covariate;
+    // Cascade over the cell, then any "more filters", in attribute order, never
+    // constrained by the compared covariate. Counts are real samples.
+    const casc = order.filter((n) => n !== cov);
+    const attrs = casc.map((n) => ({ name: n, levels: levelsOf(n) }));
+    const sel = Object.fromEntries(casc.map((n) => [n, (M.cell.includes(n) ? cur.cell[n] : cur.filters[n]) || ""]));
+    const fc = settleCascade(M.real, attrs, sel);
+    // Replica counts for the same options, from the replica's own facets.
+    const synCounts = (name) => {
+      const conds = Object.fromEntries(casc.slice(0, casc.indexOf(name)).map((n) => [n, sel[n]]));
+      return tally(M.synthetic, conds, name);
+    };
+    const fill = (s, name, anyLabel) => {
+      const j = casc.indexOf(name), a = attrs[j], syn = synCounts(name);
+      const opts = a.levels.map((l, i) => [l, fc.counts[j][i]]).filter(([l, c]) => c > 0 || l === sel[name]);
+      s.innerHTML = `<option value="">${anyLabel}</option>` + opts.map(([l, c]) =>
+        `<option value="${esc(l)}">${esc(l)} · ${c.toLocaleString()} / ${(syn[l] || 0).toLocaleString()}</option>`).join("");
+      s.value = sel[name] || "";
+    };
+    $$("[data-cell]").forEach((s) => fill(s, s.dataset.cell, s.dataset.cell === "subtype" ? "any" : "choose…"));
+    const filterNames = casc.filter((n) => !M.cell.includes(n));
+    $("#c-filters").innerHTML = filterNames.map((n) => `<label>${esc(n)}</label><select data-filter="${esc(n)}"></select><span></span>`).join("");
+    $$("[data-filter]").forEach((s) => { fill(s, s.dataset.filter, "any"); s.onchange = () => update(); });
+    $$("[data-cell]").forEach((s) => { s.onchange = () => update(); });
+    const active = filterNames.filter((n) => sel[n]);
+    $("#c-more-note").textContent = active.length ? `(${active.map((n) => `${n} = ${sel[n]}`).join(", ")})` : "(off: hold other attributes fixed)";
+    if (active.length) $("#c-more").open = true;
+
+    // Conditions every count below shares: the cell plus any filters, and the split for real.
+    const conds = Object.fromEntries(casc.map((n) => [n, sel[n]]));
+    const split = $("input[name=c-split]:checked").value;
+    const realConds = split === "all" ? conds : { ...conds, split };
+
+    // Covariates: usable when at least two non-sentinel levels occur in the cell.
+    const usable = {};
+    M.covariates.forEach((c) => {
+      const t = tally(M.real, conds, c);
+      usable[c] = Object.keys(t).filter((l) => !SENTINEL_LEVELS.includes(l) && t[l] > 0);
+    });
+    $("#c-cov").innerHTML = M.covariates.map((c) => `<option value="${c}" ${usable[c].length < 2 ? "disabled" : ""}>${c}${
+      usable[c].length < 2 ? " — not recorded in this cell" : ` · ${usable[c].length} levels`}</option>`).join("");
+    const covNow = usable[cov]?.length >= 2 ? cov : M.covariates.find((c) => usable[c].length >= 2) || cov;
+    $("#c-cov").value = covNow;
+    if (covNow !== cov) { groups = null; return update({ ...cur, covariate: covNow }); }
+    $("#c-cov").onchange = () => { groups = null; update(); };
+    if (!chryTouched) $("#c-chry").checked = cov === "sex";
+
+    // Levels of the covariate present in the cell, in reading order, sentinels last.
+    const rT = tally(M.real, realConds, cov), sT = tally(M.synthetic, conds, cov);
+    const custom = LEVEL_ORDER[cov] || [];
+    const pref = [...custom, ...levelsOf(cov).filter((l) => !custom.includes(l))];
+    const present = [...pref.filter((l) => !SENTINEL_LEVELS.includes(l)), ...pref.filter((l) => SENTINEL_LEVELS.includes(l))]
+      .filter((l) => (rT[l] || 0) + (sT[l] || 0) > 0);
+    const normal = present.filter((l) => !SENTINEL_LEVELS.includes(l));
+    const keep = (g) => (g || []).filter((l) => present.includes(l));
+    groups = groups && keep(groups.A).length && keep(groups.B).length
+      ? { A: keep(groups.A), B: keep(groups.B) }
+      : { A: normal.slice(0, 1), B: normal.slice(-1) };
+    $("#c-groups").innerHTML = `<table><thead><tr><th>${esc(cov)}</th><th class="num">real</th><th class="num">replica</th><th>group A</th><th>group B</th></tr></thead><tbody>${
+      present.map((l) => `<tr class="${SENTINEL_LEVELS.includes(l) ? "muted" : ""}"><td>${esc(l)}</td><td class="num">${(rT[l] || 0).toLocaleString()}</td><td class="num">${(sT[l] || 0).toLocaleString()}</td>
+        <td><input type="checkbox" data-g="A" data-level="${esc(l)}" ${groups.A.includes(l) ? "checked" : ""}></td>
+        <td><input type="checkbox" data-g="B" data-level="${esc(l)}" ${groups.B.includes(l) ? "checked" : ""}></td></tr>`).join("")}</tbody></table>`;
+    $$("[data-g]").forEach((cb) => cb.onchange = () => {
+      const other = cb.dataset.g === "A" ? "B" : "A";
+      if (cb.checked) $(`[data-g="${other}"][data-level="${cb.dataset.level}"]`).checked = false;   // a level sits in one group
+      groups = { A: $$('[data-g="A"]').filter((c) => c.checked).map((c) => c.dataset.level),
+                 B: $$('[data-g="B"]').filter((c) => c.checked).map((c) => c.dataset.level) };
+      update();
+    });
+
+    // The counts panel: matched samples per group and side, and what the plot will hold.
+    const cap = parseInt($("#c-cap").value, 10) || 500;
+    const sum = (t, ls) => ls.reduce((a, l) => a + (t[l] || 0), 0);
+    const n = { real: { A: sum(rT, groups.A), B: sum(rT, groups.B) }, synthetic: { A: sum(sT, groups.A), B: sum(sT, groups.B) } };
+    const plotted = (k) => Math.min(k, cap);
+    const name = (g) => groups[g].length ? groups[g].join(" + ") : "—";
+    const row = (label, v, fn = (x) => x) => `<tr><td>${label}</td><td class="num">${fn(v.A).toLocaleString()}</td><td class="num">${fn(v.B).toLocaleString()}</td><td class="num">${(fn(v.A) + fn(v.B)).toLocaleString()}</td></tr>`;
+    const totalPts = plotted(n.real.A) + plotted(n.real.B) + plotted(n.synthetic.A) + plotted(n.synthetic.B);
+    const warns = [];
+    for (const side of ["real", "synthetic"]) for (const g of ["A", "B"]) {
+      if (n[side][g] === 0) warns.push(`no ${side === "real" ? "real" : "replica"} samples in group ${g}`);
+      else if (n[side][g] < SMALL_GROUP) warns.push(`group ${g} has only ${n[side][g]} ${side === "real" ? "real" : "replica"} samples`);
+    }
+    if (n.real.A > 0 && n.real.B > 0 && Math.min(n.real.A, n.real.B) < 5) warns.push("the linear probe needs at least 5 real samples per group");
+    const cellName = M.cell.map((c) => sel[c]).filter(Boolean).join(" · ") || "no cell chosen";
+    $("#c-counts").innerHTML = `
+      <p><b>${esc(cellName)}</b>${active.length ? ` · ${active.map((k) => `${esc(k)} = ${esc(sel[k])}`).join(" · ")}` : ""}<br>
+        <span class="muted">${esc(cov)}: A = ${esc(name("A"))} vs B = ${esc(name("B"))}</span></p>
+      <table><thead><tr><th></th><th class="num">group A</th><th class="num">group B</th><th class="num">total</th></tr></thead><tbody>
+        ${row(`real${split === "all" ? "" : ` (${split} split)`}`, n.real)}
+        ${row(`replica <span class="muted">${esc(M.replica)}</span>`, n.synthetic)}
+        ${row(`<b>on the plot</b> <span class="muted">(max ${cap} per group)</span>`, { A: plotted(n.real.A) + plotted(n.synthetic.A), B: plotted(n.real.B) + plotted(n.synthetic.B) })}
+      </tbody></table>
+      <p><b>${totalPts.toLocaleString()}</b> points: ${plotted(n.real.A) + plotted(n.real.B)} real, ${plotted(n.synthetic.A) + plotted(n.synthetic.B)} synthetic.</p>
+      ${warns.map((w) => `<p class="warn-text">${esc(w)}</p>`).join("")}`;
+    const blocked = !groups.A.length || !groups.B.length ? "tick at least one level for each group"
+      : !M.cell.slice(0, 2).every((c) => sel[c]) ? "pick a tissue and a condition"
+      : [n.real.A, n.real.B, n.synthetic.A, n.synthetic.B].some((k) => k === 0) ? "every group needs real and replica samples" : "";
+    $("#c-run").disabled = !!blocked;
+    $("#c-run-note").textContent = blocked;
+  };
+
+  $$("input[name=c-split]").forEach((r) => r.onchange = () => update());
+  $("#c-cap").oninput = () => update();
+  update(f);
+  $("#c-run").onclick = runCompare;
+  if (S.compare?.result) drawCompare();
+
+  async function runCompare() {
+    const req = readForm();
+    const box = $("#c-status");
+    try {
+      const job = await api("/compare", { json: req });
+      const poll = async () => {
+        const j = await api(`/jobs/${job.id}`);
+        box.innerHTML = `<div class="row"><div class="progress"><div style="width:${j.progress * 100}%"></div></div><span class="muted">${esc(j.status)} · ${esc(j.message)}</span></div>`;
+        if (j.status === "done") {
+          S.compare = { form: req, result: j.result };
+          box.innerHTML = "";
+          drawCompare();
+        } else if (j.status === "error" || j.status === "cancelled") {
+          box.innerHTML = banner("bad", esc(j.error || j.status));
+        } else setTimeout(poll, 1000);
+      };
+      poll();
+    } catch (e) { errorInto(box, e); }
+  }
+}
+
+function drawCompare() {
+  const { form, result: r } = S.compare, p = r.points, n = p.x.length;
+  $("#c-plot-card").hidden = false;
+  const col = { A: css("--series-1"), B: css("--series-2") };
+  const surface = css("--surface"), grid = css("--grid"), ink2 = css("--ink-2"), context = css("--axis");
+  const gname = (g) => form.groups[g].join(" + ");
+  const hover = "%{customdata[2]}<br>group %{customdata[3]}<br>sex %{customdata[4]} · age %{customdata[5]}<br>stage %{customdata[6]} · grade %{customdata[7]}<extra></extra>";
+  const traces = [];
+  ["real", "synthetic"].forEach((side, k) => {
+    const xa = k ? "x2" : "x", ya = k ? "y2" : "y";
+    const other = [...Array(n).keys()].filter((i) => p.src[i] !== side);
+    traces.push({ type: "scattergl", mode: "markers", xaxis: xa, yaxis: ya, hoverinfo: "skip", showlegend: false,
+      x: other.map((i) => p.x[i]), y: other.map((i) => p.y[i]), marker: { size: 5, color: context } });
+    // Larger group first, so the smaller one stays visible on top.
+    const byGroup = ["A", "B"].map((g) => [g, [...Array(n).keys()].filter((i) => p.src[i] === side && p.group[i] === g)])
+      .sort((a, b) => b[1].length - a[1].length);
+    for (const [g, idx] of byGroup) {
+      traces.push({ type: "scattergl", mode: "markers", xaxis: xa, yaxis: ya, showlegend: false,
+        x: idx.map((i) => p.x[i]), y: idx.map((i) => p.y[i]),
+        customdata: idx.map((i) => [p.dataset[i], p.index[i], p.sample_id[i], `${g}: ${p[form.covariate][i]}`, p.sex[i], p.age[i], p.stage[i], p.grade[i]]),
+        hovertemplate: hover,
+        marker: side === "synthetic"
+          ? { symbol: "circle-open", size: 8, color: col[g], opacity: 0.9, line: { width: 1.5, color: col[g] } }
+          : { symbol: "circle", size: 8, color: col[g], opacity: 0.8, line: { width: 1, color: surface } } });
+    }
+  });
+  const axis = { showticklabels: false, showgrid: false, zeroline: false, showline: true, linecolor: grid, mirror: true };
+  const count = (side) => r.plotted[side].A + r.plotted[side].B;
+  const layout = {
+    height: 520, margin: { l: 10, r: 10, t: 30, b: 10 }, paper_bgcolor: surface, plot_bgcolor: surface,
+    hovermode: "closest", font: { family: "system-ui, -apple-system, Segoe UI, sans-serif", color: ink2, size: 12 },
+    hoverlabel: { bgcolor: surface, font: { color: css("--ink") }, bordercolor: grid },
+    grid: { rows: 1, columns: 2, pattern: "independent", xgap: 0.04 },
+    xaxis: axis, yaxis: axis, xaxis2: { ...axis, matches: "x" }, yaxis2: { ...axis, matches: "y" },
+    annotations: [["real", "x", `Real · ${count("real")}`], ["synthetic", "x2", `Replica ${r.replica} · ${count("synthetic")}`]].map(([, xa, t]) => ({
+      text: esc(t), showarrow: false, xref: `${xa} domain`, yref: `${xa === "x" ? "y" : "y2"} domain`, x: 0, y: 1.0,
+      xanchor: "left", yanchor: "bottom", font: { size: 12, color: ink2 } })),
+  };
+  const swatch = (c) => `<span class="sw" style="background:${c}"></span>`;
+  const shape = (open) => `<svg width="12" height="12" viewBox="0 0 12 12"><path d="M6 1.5a4.5 4.5 0 1 0 0.001 0z" fill="${open ? "none" : ink2}" stroke="${ink2}" stroke-width="1.5"/></svg>`;
+  const cell = Object.values(form.cell).filter(Boolean).join(" · ");
+  $("#c-legend").innerHTML = `<span><b>${esc(cell)}</b> · ${esc(form.covariate)}</span>` +
+    `<span>${swatch(col.A)}A: ${esc(gname("A"))}</span><span>${swatch(col.B)}B: ${esc(gname("B"))}</span>` +
+    `<span>${shape(false)}filled = real</span><span>${shape(true)}open = replica</span><span>${swatch(context)}other side</span>` +
+    `<span class="muted">${r.n_genes.toLocaleString()} genes${form.exclude_chry ? " (chrY excluded)" : ""} · perplexity ${r.perplexity}</span>`;
+  const el = $("#c-plot");
+  Plotly.react(el, traces, layout, { displaylogo: false, responsive: true });
+  el.removeAllListeners?.("plotly_click");
+  el.on("plotly_click", (ev) => {
+    const cd = ev.points?.[0]?.customdata;
+    if (cd) location.hash = `#/sample/${encodeURIComponent(cd[0])}/${cd[1]}`;
+  });
+
+  // Metrics: real CV AUC is the ceiling (how separable A and B are in real data at
+  // all); train-real/test-synthetic AUC asks whether replica samples carry that signal.
+  const m = r.metrics, pr = m.probe, kn = m.knn, f3 = (x) => (x == null ? "–" : x.toFixed(3));
+  let reading = "";
+  if (pr && pr.real_cv_auc > 0.55) {
+    const share = (pr.train_real_test_synthetic_auc - 0.5) / (pr.real_cv_auc - 0.5);
+    reading = share >= 1
+      // Above the real ceiling is not "better": the replica separates the groups more
+      // cleanly than real samples do, i.e. it may exaggerate the difference.
+      ? "The replica separates the groups at least as cleanly as real data does. Above the real ceiling, that suggests it exaggerates the difference rather than reproducing it."
+      : `The replica carries about <b>${Math.round(Math.max(0, share) * 100)}%</b> of the real separation above chance.`;
+  } else if (pr) {
+    reading = "The groups barely separate in real data here (CV AUC ≤ 0.55), so there is little signal for the replica to reproduce.";
+  }
+  $("#c-metrics").innerHTML = `<table class="wrap"><tbody>
+    <tr><td>Real CV AUC <span class="muted">(ceiling: how separable A and B are in real data)</span></td><td class="num">${pr ? f3(pr.real_cv_auc) : "–"}</td></tr>
+    <tr><td>Train on real → test on replica AUC <span class="muted">(does the replica carry that signal?)</span></td><td class="num">${pr ? f3(pr.train_real_test_synthetic_auc) : "–"}</td></tr>
+    <tr><td>kNN group agreement, real · replica · chance <span class="muted">(k = ${kn?.k ?? 15})</span></td><td class="num">${kn ? `${f3(kn.real_balanced)} · ${f3(kn.synthetic_balanced)} · ${f3(kn.chance_balanced)}` : "–"}</td></tr>
+    </tbody></table>
+    <p>${reading}${!pr ? " The linear probe needs at least 5 real samples per group." : ""}</p>`;
 }
 
 /* =====================================================================

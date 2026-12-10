@@ -123,7 +123,8 @@ SENTINELS = ("unknown", "not_applicable")
 # there. The page serves from the laptop's checkout while this server runs whatever
 # image the VM last pulled, so the two drift apart; a mismatch shows a redeploy banner.
 # 2: /api/facets and /api/datasets/<id>/facets (cascading filters).
-API_VERSION = 2
+# 3: /api/compare/meta and /api/compare (covariate comparison t-SNE).
+API_VERSION = 3
 
 
 class Context:
@@ -634,6 +635,36 @@ def create_app(ctx: Context) -> FastAPI:
         return j.to_dict(with_result=False)
 
     # ---- t-SNE ----------------------------------------------------------------------------
+    def canonical_replica():
+        """The replica named first on the command line (synthetic_A8_w1), if it loaded.
+        Covariate comparisons are real vs this replica only."""
+        for name in (r for r in ctx.args.replica.split(",") if r and r != "none"):
+            if name in store().datasets:
+                return name
+        raise HTTPException(409, "no replica is loaded; start the server with --replica")
+
+    @app.get("/api/compare/meta")
+    def compare_meta():
+        """Everything the comparison form counts from, fetched once per page visit:
+        every real and replica row's cell and covariate labels (as facet codes, cached
+        server-side), so the counts panel can show how many points each group will
+        have, per side, before anything runs."""
+        rid = canonical_replica()
+        return {"replica": rid, "cell": list(embed.COMPARE_CELL),
+                "covariates": list(embed.COMPARE_COVARIATES),
+                "real": dataset_facets("real"), "synthetic": dataset_facets(rid)}
+
+    @app.post("/api/compare")
+    def compare(req: dict = Body(...)):
+        rid = canonical_replica()
+        try:                    # reject a malformed request now, not inside the job
+            embed.compare_selection(store().real, req)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        job = ctx.jobs.submit("compare", req,
+                              lambda job: embed.run_compare(job, ctx.store, rid, req), lane="cpu")
+        return job.to_dict()
+
     @app.post("/api/tsne")
     def tsne(req: dict = Body(...)):
         store()
