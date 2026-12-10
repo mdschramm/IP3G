@@ -1211,11 +1211,16 @@ function drawCompare() {
   let reading = "";
   if (pr && pr.real_cv_auc > 0.55) {
     const share = (pr.train_real_test_synthetic_auc - 0.5) / (pr.real_cv_auc - 0.5);
-    reading = share >= 1
-      // Above the real ceiling is not "better": the replica separates the groups more
-      // cleanly than real samples do, i.e. it may exaggerate the difference.
-      ? "The replica separates the groups at least as cleanly as real data does. Above the real ceiling, that suggests it exaggerates the difference rather than reproducing it."
-      : `The replica carries about <b>${Math.round(Math.max(0, share) * 100)}%</b> of the real separation above chance.`;
+    // An AUC from a couple of hundred samples per group is good to about ±0.03, so a
+    // replica within 0.05 of the real ceiling matches it. Clearly above the ceiling is
+    // not "better": the replica separates the groups more cleanly than real samples
+    // do, i.e. it may exaggerate the difference.
+    const gap = pr.train_real_test_synthetic_auc - pr.real_cv_auc;
+    reading = gap > 0.05
+      ? "The replica separates the groups clearly more cleanly than real data does (AUC above the real ceiling), which suggests it exaggerates the difference rather than reproducing it."
+      : gap >= -0.05
+        ? "The replica separates the groups about as well as real data does (within ±0.05 AUC, about the noise at these group sizes)."
+        : `The replica carries about <b>${Math.round(Math.max(0, share) * 100)}%</b> of the real separation above chance.`;
   } else if (pr) {
     reading = "The groups barely separate in real data here (CV AUC ≤ 0.55), so there is little signal for the replica to reproduce.";
   }
