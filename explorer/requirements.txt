@@ -1,0 +1,4 @@
+# Installed on top of environment.yml — the runtime Docker stage pip-installs this
+# file so the fast (remote-base) build path keeps working without a conda rebuild.
+fastapi==0.115.12
+uvicorn==0.55.0

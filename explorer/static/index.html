@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IP3G explorer</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+</head>
+<body>
+  <header>
+    <h1>IP3G explorer</h1>
+    <nav>
+      <a href="#/control" data-nav="control">Control</a>
+      <a href="#/datasets" data-nav="datasets">Datasets</a>
+      <a href="#/generate" data-nav="generate">Generate</a>
+      <a href="#/tsne" data-nav="tsne">t-SNE</a>
+    </nav>
+    <div class="pills">
+      <span class="pill" id="pill-vm"><span class="dot"></span><span>VM …</span></span>
+      <span class="pill" id="pill-tunnel"><span class="dot"></span><span>tunnel …</span></span>
+      <span class="pill" id="pill-api"><span class="dot"></span><span>API …</span></span>
+    </div>
+  </header>
+  <main id="view"></main>
+
+  <dialog id="confirm">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-body" class="small"></p>
+      <div class="row" style="justify-content:flex-end">
+        <button value="cancel">Cancel</button>
+        <button value="ok" class="primary" id="confirm-ok">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
