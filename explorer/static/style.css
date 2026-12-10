@@ -80,6 +80,8 @@ main { padding: 18px 20px 60px; max-width: 1500px; margin: 0 auto; }
 }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
 .muted { color: var(--muted); }
+.warn-text { color: var(--ink); font-weight: 600; }
+.warn-text::before { content: "\26A0\FE0E  "; color: var(--warning); }
 .small { font-size: 12px; }
 .banner {
   padding: 10px 14px; border-radius: 6px; margin-bottom: 14px;

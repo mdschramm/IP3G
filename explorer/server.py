@@ -280,6 +280,59 @@ def create_app(ctx: Context) -> FastAPI:
                                for n, s in ctx.attribute_sizes],
                 "sentinels": list(SENTINELS), "null": NULL}
 
+    facet_cache = {}
+
+    @app.get("/api/facets")
+    def facets():
+        """Every real sample's attribute codes (vocab indices), one column per attribute.
+
+        The Generate form counts co-occurrence from these in the browser, so each
+        dropdown offers only levels that occur with the other selections (kidney ->
+        kich/kirc/kirp/none) without a round trip per click. Built from the same
+        labels frame match-real filters on, so a count shown is a count that matches.
+        """
+        if "real" not in facet_cache:
+            labels = store().real.labels
+            names = [n for n, _ in ctx.attribute_sizes]
+            cols = []
+            for n in names:
+                index = {level: i for i, level in enumerate(ctx.vocab[n])}
+                cols.append([index[v] for v in labels[n].astype(str)])
+            facet_cache["real"] = {"attributes": names, "n": len(labels), "codes": cols}
+        return facet_cache["real"]
+
+    @app.get("/api/datasets/{ds_id}/facets")
+    def dataset_facets(ds_id: str):
+        """One dataset's own label columns as codes into the levels it actually holds.
+
+        Unlike /api/facets (vocab-wide, for the Generate form), levels here are only
+        those present, in vocab order, with anything outside the vocab after them —
+        `<null>` in a grid set, and the `split` column on the real corpus. The
+        Datasets filters and the t-SNE tissue counts are built from it.
+        """
+        try:
+            labels = store().labels_of(ds_id)
+        except KeyError:
+            raise HTTPException(404, f"no dataset {ds_id!r}") from None
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        key = (ds_id, len(labels))
+        if key not in facet_cache:
+            names = [n for n, _ in ctx.attribute_sizes if n in labels]
+            names += [c for c in ("split",) if c in labels]
+            levels, cols = [], []
+            for n in names:
+                values = labels[n].astype(str).to_numpy()
+                present = set(values)
+                order = [v for v in ctx.vocab.get(n, []) if v in present]
+                order += sorted(present - set(order))
+                index = {v: i for i, v in enumerate(order)}
+                levels.append(order)
+                cols.append([index[v] for v in values])
+            facet_cache[key] = {"attributes": names, "levels": levels, "n": len(labels),
+                                "codes": cols}
+        return facet_cache[key]
+
     # ---- datasets --------------------------------------------------------------------
     @app.get("/api/datasets")
     def datasets():
@@ -294,6 +347,8 @@ def create_app(ctx: Context) -> FastAPI:
         if os.path.dirname(os.path.abspath(path)) != os.path.abspath(ctx.explorer_dir):
             raise HTTPException(400, "refusing to delete outside the explorer directory")
         ctx.store.forget(ds_id)
+        for key in [k for k in facet_cache if isinstance(k, tuple) and k[0] == ds_id]:
+            del facet_cache[key]        # the name is free again; a new set may reuse it
         shutil.rmtree(path)
         return {"deleted": ds_id}
 
@@ -470,6 +525,7 @@ def create_app(ctx: Context) -> FastAPI:
                                            errors="ignore").value_counts().head(50)
                   .reset_index(name="count"))
         return {"n": len(codes), "eta_seconds": eta,
+                "dropped_combos": frame.attrs.get("dropped_combos", 0),
                 "columns": list(combos.columns),
                 "combos": combos.astype(str).to_numpy().tolist()}
 

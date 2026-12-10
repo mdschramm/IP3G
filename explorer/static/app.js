@@ -97,6 +97,58 @@ async function vocab() {
   if (!S.vocab) S.vocab = await api("/vocab");
   return S.vocab;
 }
+async function facets() {
+  if (!S.facets) S.facets = await api("/facets");
+  return S.facets;
+}
+// Cascading counts over the real corpus, in attribute order (tissue, condition,
+// subtype, source, sex, age, stage, grade): each attribute's levels are counted over
+// the real samples that match the selections BEFORE it, never after. Tissue always
+// lists every tissue, subtype narrows to the chosen tissue, and changing an upstream
+// choice clears whatever downstream no longer fits, instead of locking the upstream
+// list the way symmetric faceting would (pick kirc, and lung vanishes from tissue).
+// A row whose first mismatch is attribute m counts for attributes 0..m.
+function facetCounts(F, attrs, sel) {
+  const cols = attrs.map((a) => F.codes[F.attributes.indexOf(a.name)]);
+  const want = attrs.map((a) => (sel[a.name] ? a.levels.indexOf(sel[a.name]) : -1));
+  const counts = attrs.map((a) => new Array(a.levels.length).fill(0));
+  let total = 0;
+  for (let r = 0; r < F.n; r++) {
+    let m = 0;
+    while (m < cols.length && (want[m] < 0 || cols[m][r] === want[m])) m++;
+    if (m === cols.length) total++;
+    for (let j = 0; j <= Math.min(m, cols.length - 1); j++) counts[j][cols[j][r]]++;
+  }
+  return { counts, total };
+}
+// Clear, earliest first, any selection that has no rows under the selections before
+// it, until the selection is consistent. Returns facetCounts for the settled selection
+// plus what was cleared. keepZero (extrapolation) leaves every selection standing.
+function settleCascade(F, attrs, sel, keepZero = false) {
+  const cleared = [];
+  for (;;) {
+    const fc = facetCounts(F, attrs, sel);
+    const bad = keepZero ? null : attrs.find((a, j) => sel[a.name] && !fc.counts[j][a.levels.indexOf(sel[a.name])]);
+    if (!bad) return { ...fc, cleared };
+    cleared.push(`${bad.name} = ${sel[bad.name]}`);
+    sel[bad.name] = "";
+  }
+}
+function fillSelect(s, a, counts, value, anyLabel, showZero = false) {
+  const opts = a.levels.map((l, i) => [l, counts[i]]).filter(([l, c]) => c > 0 || showZero || l === value);
+  s.innerHTML = `<option value="">${anyLabel}</option>` + opts.map(([l, c]) =>
+    `<option value="${esc(l)}">${esc(l)} · ${c ? c.toLocaleString() : "0, extrapolation"}</option>`).join("");
+  s.value = value || "";
+}
+// A dataset's own label facets (levels it holds, incl. <null> and split), keyed by
+// size too so a deleted-and-regenerated set of the same name is refetched.
+async function datasetFacets(id, n) {
+  S.dsFacets = S.dsFacets || {};
+  const key = `${id}:${n}`;
+  if (!S.dsFacets[key]) S.dsFacets[key] = await api(`/datasets/${encodeURIComponent(id)}/facets`);
+  return S.dsFacets[key];
+}
+const facetAttrs = (F) => F.attributes.map((name, j) => ({ name, levels: F.levels[j] }));
 async function layoutGenes(which) {
   if (!S.layoutGenes[which]) S.layoutGenes[which] = await api(`/layout/${which}/genes`);
   return S.layoutGenes[which];
@@ -383,10 +435,11 @@ async function renderDatasets() {
 }
 
 async function renderDataset(id) {
-  const [voc, all] = await Promise.all([vocab(), api("/datasets")]);
+  const all = await api("/datasets");
   const d = all.find((x) => x.id === id);
   if (!d) throw new Error(`no dataset ${id}`);
-  const filterCols = [...voc.attributes.map((a) => a.name), ...(d.kind === "real" ? ["split"] : [])];
+  const F = await datasetFacets(id, d.n);
+  const fattrs = facetAttrs(F);
   view().innerHTML = `
   <div class="card">
     <h2>${esc(id)} <span class="muted small">${esc(d.kind)} · ${d.n?.toLocaleString() ?? "?"} samples</span></h2>
@@ -395,14 +448,10 @@ async function renderDataset(id) {
     <div class="row" id="dl-row"><span class="muted small">downloads…</span></div>
   </div>
   <div class="card">
-    <div class="row" id="filters">${filterCols.map((c) => {
-      const levels = c === "split" ? ["train", "test", "unsplit"] : voc.attributes.find((a) => a.name === c).levels;
-      const extra = d.kind !== "real" && c !== "split" ? [voc.null] : [];
-      return `<label>${esc(c)} <select data-col="${esc(c)}"><option value="">any</option>${
-        [...levels, ...extra].map((l) => `<option>${esc(l)}</option>`).join("")}</select></label>`;
-    }).join("")}
+    <div class="row" id="filters">${fattrs.map((a) => `<label>${esc(a.name)} <select data-col="${esc(a.name)}"></select></label>`).join("")}
       <label class="inline"><input type="checkbox" id="show-thumbs"> images</label>
     </div>
+    <p class="small muted" id="filter-note"></p>
     <div class="row"><button id="pg-prev">‹ prev</button><span id="pg-info" class="small muted"></span><button id="pg-next">next ›</button></div>
     <div id="thumbs" class="thumbs"></div>
     <div id="rows" class="scroll"></div>
@@ -442,7 +491,17 @@ async function renderDataset(id) {
       <div>#${i} ${esc(r.rows[k][r.columns.indexOf("tissue")])} · ${esc(r.rows[k][r.columns.indexOf("condition")])}</div></div>`).join("") : "";
     $$("#thumbs .thumb").forEach((t) => t.onclick = () => { location.hash = `#/sample/${encodeURIComponent(id)}/${t.dataset.i}`; });
   };
-  $$("#filters select").forEach((s) => s.onchange = () => { offset = 0; load().catch((e) => errorInto($("#rows"), e)); });
+  // Same cascade as the Generate form, over this dataset's own labels: each filter
+  // lists only levels present among rows matching the filters before it.
+  const refilter = () => {
+    const sel = Object.fromEntries($$("#filters select").map((s) => [s.dataset.col, s.value]));
+    const fc = settleCascade(F, fattrs, sel);
+    $$("#filters select").forEach((s, j) => fillSelect(s, fattrs[j], fc.counts[j], sel[fattrs[j].name], "any"));
+    $("#filter-note").textContent = fc.cleared.length
+      ? `Cleared ${fc.cleared.join(", ")}: no rows with the earlier filters.` : "";
+  };
+  refilter();
+  $$("#filters select").forEach((s) => s.onchange = () => { refilter(); offset = 0; load().catch((e) => errorInto($("#rows"), e)); });
   $("#show-thumbs").onchange = () => load();
   $("#show-thumbs").checked = d.kind === "generated";
   $("#pg-prev").onclick = () => { offset = Math.max(0, offset - limit); load(); };
@@ -454,7 +513,7 @@ async function renderDataset(id) {
    Generate
    ===================================================================== */
 async function renderGenerate() {
-  const voc = await vocab();
+  const [voc, F] = await Promise.all([vocab(), facets()]);
   const attrs = voc.attributes;
   view().innerHTML = `
   <div class="grid2">
@@ -466,8 +525,10 @@ async function renderGenerate() {
       </div>
       <p class="small muted" id="mode-help"></p>
       <div class="attr-grid" id="attr-grid"></div>
+      <p class="small" id="facet-status"></p>
       <div class="row" id="grid-n"><label>samples per combination <input id="g-nper" type="number" min="1" value="8"></label>
-        <label class="inline"><input type="checkbox" id="g-sent"> sweep unknown / not_applicable too</label></div>
+        <label class="inline"><input type="checkbox" id="g-sent"> sweep unknown / not_applicable too</label>
+        <label class="inline" title="offer and generate combinations no real sample has, e.g. kidney + luad: the model accepts them, but the result is a blend of directions it never saw together"><input type="checkbox" id="g-extrap"> allow combinations with no real samples (extrapolation)</label></div>
       <div class="row" id="match-n" hidden><label>samples <input id="g-n" type="number" min="1" value="64"></label>
         <label>rows <select id="g-sampling"><option value="even">evenly spaced</option><option value="random">random (seeded)</option></select></label></div>
       <h3>Sampler</h3>
@@ -502,22 +563,56 @@ async function renderGenerate() {
       : "Copies all eight attributes from real samples that match the filter, so the set has the real cell's covariate mix (the replica's contract, on a subset).";
     grid.innerHTML = attrs.map((a) => `
       <label>${esc(a.name)}</label>
-      <select data-attr="${esc(a.name)}"><option value="">${mode === "grid" ? "&lt;null&gt;" : "any"}</option>${
-        a.levels.map((l) => `<option>${esc(l)}</option>`).join("")}</select>
+      <select data-attr="${esc(a.name)}"></select>
       ${mode === "grid" ? `<label class="inline small"><input type="checkbox" data-sweep="${esc(a.name)}"> sweep</label>` : "<span></span>"}`).join("");
     $$("[data-sweep]", grid).forEach((cb) => cb.onchange = () => {
       const sel = $(`select[data-attr="${cb.dataset.sweep}"]`, grid);
       sel.disabled = cb.checked;
+      updateFacets();
     });
+    $$("select[data-attr]", grid).forEach((s) => s.onchange = updateFacets);
     const saved = S.genForm?.[mode];
-    if (saved) {
-      $$("select[data-attr]", grid).forEach((s) => { s.value = saved.sel[s.dataset.attr] || ""; });
-      $$("[data-sweep]", grid).forEach((c) => { c.checked = !!saved.sweep[c.dataset.sweep]; c.onchange(); });
-    } else if (mode === "grid") {
-      $('select[data-attr="tissue"]', grid).value = "kidney";
-      $('select[data-attr="condition"]', grid).value = "tumor";
-    }
+    const start = saved ? saved.sel : mode === "grid" ? { tissue: "kidney", condition: "tumor" } : {};
+    updateFacets(start);
+    if (saved) $$("[data-sweep]", grid).forEach((c) => { c.checked = !!saved.sweep[c.dataset.sweep]; c.onchange(); });
   };
+
+  // Rebuild every attribute's options from the cascading counts (facetCounts). Levels
+  // with no real samples under the earlier selections are hidden (or, in grid mode with
+  // extrapolation allowed, shown and marked); a selection that stops occurring is
+  // cleared and said so.
+  const updateFacets = (initial) => {
+    const mode = $("input[name=mode]:checked").value;
+    const extrap = mode === "grid" && $("#g-extrap").checked;
+    const sels = $$("select[data-attr]", grid);
+    const sel = {};
+    sels.forEach((s) => {
+      const swept = $(`[data-sweep="${s.dataset.attr}"]`, grid)?.checked;
+      const v = initial && !initial.target ? initial[s.dataset.attr] || "" : s.value;
+      sel[s.dataset.attr] = swept ? "" : v;
+    });
+    const fc = settleCascade(F, attrs, sel, extrap);
+    sels.forEach((s) => {
+      const j = attrs.findIndex((a) => a.name === s.dataset.attr);
+      const swept = $(`[data-sweep="${attrs[j].name}"]`, grid)?.checked;
+      fillSelect(s, attrs[j], fc.counts[j], swept ? s.value : sel[attrs[j].name],
+                 mode === "grid" ? "&lt;null&gt;" : "any", extrap);
+    });
+    let note = "";
+    if (mode === "grid") {
+      note = `<b>${fc.total.toLocaleString()}</b> real samples share the fixed attributes.`;
+    } else {
+      const n = parseInt($("#g-n").value, 10) || 0;
+      note = `<b>${fc.total.toLocaleString()}</b> real samples match, to draw rows from.`;
+      if (n > fc.total && fc.total > 0) {
+        note += ` <span class="warn-text">Asking for ${n.toLocaleString()}: rows repeat, each used about ${(n / fc.total).toFixed(1)}×.</span>`;
+      }
+    }
+    if (fc.cleared.length) note += ` Cleared ${fc.cleared.map(esc).join(", ")}: no real samples with the earlier choices.`;
+    $("#facet-status").innerHTML = `<span class="muted">${note}</span>`;
+  };
+  $("#g-extrap").onchange = () => updateFacets();
+  $("#g-n").oninput = () => updateFacets();
   $$("input[name=mode]").forEach((r) => r.onchange = renderAttrs);
   renderAttrs();
 
@@ -532,6 +627,7 @@ async function renderGenerate() {
     if (mode === "grid") {
       const sw = Object.keys(sweep).filter((k) => sweep[k]);
       return { ...common, sweep: sw, n_per_combo: parseInt($("#g-nper").value, 10), include_sentinels: $("#g-sent").checked,
+        allow_extrapolation: $("#g-extrap").checked,
         fixed: Object.fromEntries(Object.entries(sel).filter(([k, v]) => v && !sw.includes(k))) };
     }
     return { ...common, n: parseInt($("#g-n").value, 10), sampling: $("#g-sampling").value,
@@ -541,7 +637,8 @@ async function renderGenerate() {
     const out = $("#g-out");
     try {
       const p = await api("/generate/preview", { json: body() });
-      out.innerHTML = `<p><b>${p.n.toLocaleString()}</b> samples${p.eta_seconds != null ? ` · about ${fmtSecs(p.eta_seconds)} at the last measured rate` : ""}</p>
+      out.innerHTML = `<p><b>${p.n.toLocaleString()}</b> samples${p.eta_seconds != null ? ` · about ${fmtSecs(p.eta_seconds)} at the last measured rate` : ""}${
+        p.dropped_combos ? ` · ${p.dropped_combos} swept combination${p.dropped_combos > 1 ? "s" : ""} with no real samples left out` : ""}</p>
         <div class="scroll" style="max-height:260px"><table><thead><tr>${p.columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead>
         <tbody>${p.combos.map((r) => `<tr>${r.map((v) => `<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
     } catch (e) { errorInto(out, e); }
@@ -596,7 +693,8 @@ async function renderTsne() {
   <div class="card">
     <h2>Real vs synthetic t-SNE</h2>
     <h3>Tissues</h3>
-    <div class="check-list">${tissues.map((t) => `<label class="inline"><input type="checkbox" data-tissue="${esc(t)}" ${defaults.tissues.includes(t) ? "checked" : ""}> ${esc(t)}</label>`).join("")}</div>
+    <p class="small muted" id="t-count-key"></p>
+    <div class="check-list">${tissues.map((t) => `<label class="inline" data-tissue-label="${esc(t)}"><input type="checkbox" data-tissue="${esc(t)}" ${defaults.tissues.includes(t) ? "checked" : ""}> ${esc(t)} <span class="small muted" data-tissue-count="${esc(t)}"></span></label>`).join("")}</div>
     <h3>Sources <span class="muted small">(up to 3 — one colour each)</span></h3>
     <div class="check-list">${sources.map(([v, l]) => `<label class="inline"><input type="checkbox" data-source="${esc(v)}" ${defaults.sources.includes(v) ? "checked" : ""}> ${esc(l)}</label>`).join("")}</div>
     <div class="row" style="margin-top:10px">
@@ -621,10 +719,55 @@ async function renderTsne() {
     <p class="small muted">Click a point to open that sample. One embedding is fitted over all sources together, on exact genes only (decoded synthetic and real data.npy compared on equal terms).</p>
   </div>`;
   $("#t-cond").value = defaults.condition;
-  $$("[data-source]").forEach((cb) => cb.onchange = () => {
-    const on = $$("[data-source]").filter((c) => c.checked);
-    if (on.length > 3) { cb.checked = false; alert("At most 3 sources — a scatter cannot keep more colours apart."); }
-  });
+  // At most 3 sources, one colour each: once three are ticked the rest are disabled
+  // rather than rejected after the click.
+  const limitSources = () => {
+    const on = $$("[data-source]").filter((c) => c.checked).length;
+    $$("[data-source]").forEach((c) => {
+      c.disabled = !c.checked && on >= 3;
+      c.parentElement.title = c.disabled ? "At most 3 sources: a scatter cannot keep more colours apart" : "";
+    });
+  };
+  // Samples per tissue in each ticked source, under the chosen condition, from each
+  // dataset's own label facets. A tissue a source has none of is muted, so a
+  // kidney-only generated set does not silently produce empty synthetic panels.
+  const sizeOf = Object.fromEntries(all.map((d) => [d.id, d.n]));
+  const tissueCounts = async (src, cond) => {
+    const [id, split] = src.split(":");
+    const F = await datasetFacets(id, sizeOf[id]);
+    const col = (name) => F.codes[F.attributes.indexOf(name)];
+    const lev = (name) => F.levels[F.attributes.indexOf(name)];
+    const t = col("tissue"), tl = lev("tissue"), c = col("condition"), cl = lev("condition");
+    const sp = split ? col("split") : null, spl = split ? lev("split") : null;
+    const out = {};
+    for (let r = 0; r < F.n; r++) {
+      if (cond !== "both" && cl[c[r]] !== cond) continue;
+      if (sp && spl[sp[r]] !== split) continue;
+      out[tl[t[r]]] = (out[tl[t[r]]] || 0) + 1;
+    }
+    return out;
+  };
+  const updateCounts = async () => {
+    const srcs = $$("[data-source]").filter((c) => c.checked).map((c) => c.dataset.source);
+    const cond = $("#t-cond").value;
+    let per;
+    try { per = await Promise.all(srcs.map((s) => tissueCounts(s, cond))); } catch (e) { return; }
+    $("#t-count-key").textContent = srcs.length
+      ? `Samples per tissue${cond === "both" ? "" : ` (${cond})`}: ${srcs.map((s) => sources.find(([v]) => v === s)?.[1] ?? s).join(" / ")}` : "";
+    tissues.forEach((t) => {
+      const n = per.map((m) => m[t] || 0);
+      const empty = srcs.filter((_, k) => !n[k]);
+      $(`[data-tissue-count="${t}"]`).textContent = srcs.length ? n.map((x) => x.toLocaleString()).join(" / ") : "";
+      const label = $(`[data-tissue-label="${t}"]`);
+      label.classList.toggle("muted", empty.length > 0);
+      const name = (src) => sources.find(([v]) => v === src)?.[1] ?? src;
+      label.title = empty.length ? `no ${cond === "both" ? "" : cond + " "}${t} samples in ${empty.map(name).join(", ")}` : "";
+    });
+  };
+  $$("[data-source]").forEach((cb) => cb.onchange = () => { limitSources(); updateCounts(); });
+  $("#t-cond").addEventListener("change", updateCounts);
+  limitSources();
+  updateCounts();
   $("#t-run").onclick = runTsne;
   $("#t-color").onchange = drawTsne;
   $("#t-facet").onchange = drawTsne;

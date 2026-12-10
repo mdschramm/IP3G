@@ -65,12 +65,31 @@ def _grid(req, attribute_sizes, vocab, real_frame):
     except SystemExit as exc:           # build_grid reports bad requests this way
         raise RequestError(str(exc)) from None
     counts = support_counts(real_frame, levels, list(fixed) + swept)
+    # Attributes are embedded independently and summed, so the model accepts any
+    # combination — kidney + luad included — but one with no real samples is a blend
+    # of directions it never saw together, not biology. Drop those unless the request
+    # asks for extrapolation explicitly; a sweep then crosses only the levels that
+    # actually occur with the fixed attributes (kidney: kich/kirc/kirp/none, not 20).
+    if not req.get("allow_extrapolation"):
+        keep = [i for i, c in enumerate(counts) if c > 0]
+        if not keep:
+            raise RequestError(
+                f"no real samples have {fixed or 'this combination'}; allow extrapolation "
+                "to generate it anyway")
+        dropped = len(counts) - len(keep)
+        codes = codes[keep]
+        levels = [levels[i] for i in keep]
+        counts = [counts[i] for i in keep]
+    else:
+        dropped = 0
     rows = []
     for i, (readable, n_real) in enumerate(zip(levels, counts)):
         for k in range(n_per):
             rows.append({"sample_id": f"synth_{i:03d}_{k:04d}", **readable,
                          "real_support": n_real, "extrapolated": bool(n_real == 0)})
-    return np.repeat(codes, n_per, axis=0), pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    frame.attrs["dropped_combos"] = dropped
+    return np.repeat(codes, n_per, axis=0), frame
 
 
 def _match_real(req, attribute_sizes, real_frame, real_codes, rng):

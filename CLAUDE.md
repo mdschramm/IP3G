@@ -448,6 +448,18 @@ python -m explorer.control                        # opens the browser
   - *Grid* mode reuses `generate_covariate_grid.build_grid`: unspecified attributes get the null
     token.
   - *Match real* mode copies all eight attributes from real rows matching a filter.
+  - The form's dropdowns cascade in attribute order (tissue → condition → subtype → source →
+    sex → age → stage → grade). Each lists only levels that occur in real samples with the
+    earlier choices, with counts, from `/api/facets`. Kidney offers kich/kirc/kirp, prostate
+    offers male only, and normal offers subtype `none`. Changing an earlier choice clears later
+    ones that no longer fit. Grid requests also drop swept combinations with zero real support
+    unless `allow_extrapolation` is set: the model accepts kidney + luad (attributes are embedded
+    independently), but it never saw that combination, so the output is a blend, not biology.
+  - The same cascade drives the Datasets page filters, counted over that dataset's own labels
+    (`/api/datasets/<id>/facets`, read from `labels.csv` without loading the set). Match-real
+    warns when asked for more samples than match, since rows then repeat. The t-SNE form shows
+    samples per tissue for each ticked source, mutes tissues a source has none of, and disables
+    a fourth source.
   - Generation passes `seed=` to the sampler, which draws each row's starting noise statelessly
     from (seed, row index). Re-running a seed reproduces the set byte for byte, verified on
     Metal, and batch size does not change which noise a row gets. Sets made before 2026-12-09

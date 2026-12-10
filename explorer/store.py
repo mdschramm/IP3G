@@ -239,6 +239,19 @@ class Store:
                 out[name] = (path, kind)
         return out
 
+    def labels_of(self, ds_id):
+        """A dataset's labels without loading it: counting tissues for the t-SNE form
+        must not decode a whole replica (~100 s) just to read its labels.csv."""
+        if ds_id in self.datasets:
+            return self.datasets[ds_id].labels
+        dirs = self.candidate_dirs()
+        if ds_id not in dirs:
+            raise KeyError(ds_id)
+        path = dirs[ds_id][0]
+        if self.disk_status(path)["state"] != "complete":
+            raise RuntimeError(f"{ds_id} is not complete")
+        return pd.read_csv(os.path.join(path, "labels.csv"), keep_default_na=False)
+
     def get(self, ds_id) -> Dataset:
         """A loaded dataset, loading a complete on-disk set on first use."""
         if ds_id in self.datasets:
