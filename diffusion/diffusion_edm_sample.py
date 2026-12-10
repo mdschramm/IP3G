@@ -6,7 +6,8 @@ Diffusion-Based Generative Models") with classifier-free guidance.
 
 Two model evaluations per step (Euler predictor + Heun corrector), except at
 the final step (σ_next = 0) where only the Euler step fires to avoid a divide-
-by-zero in the ODE direction.
+by-zero in the ODE direction. Each step runs as one compiled tf.function, and
+at guidance_scale=1.0 the CFG pair collapses to the conditional pass alone.
 
 Usage:
     from diffusion.diffusion_edm_sample import sample_edm_batch
@@ -27,6 +28,7 @@ Usage:
 """
 
 import os
+import weakref
 
 import numpy as np
 import tensorflow as tf
@@ -35,45 +37,92 @@ from tqdm import tqdm
 import diffusion.diffusion_utils as diffusion_utils
 
 
-def _denoise(model, x, sigma, cond_labels, uncond_labels, guidance_scale, sigma_data, n,
-             mask_batch):
-    """Run a single CFG denoiser call at noise level sigma.
+def _precond(sigma, sigma_data):
+    """EDM preconditioning at one noise level, as a float32 [5] tensor.
 
-    mask_batch: (n, H, W, C) float32 occupancy mask — broadcast to 2n for the
-                concatenated CFG forward pass.
-
-    Returns:
-        D: denoised image estimate  D(x, σ, c) = c_skip*x + c_out*F_cfg
-        d: ODE direction            d = (x - D) / σ
+    (c_skip, c_out, c_in, c_noise, sigma), computed in float64 on the host and cast
+    once, so the compiled step sees the same constants the eager sampler did and the
+    schedule stays a tensor argument rather than a value baked into the graph.
     """
     s2 = float(sigma) ** 2
     d2 = float(sigma_data) ** 2
     c_skip  = d2 / (s2 + d2)
     c_out   = float(sigma) * float(sigma_data) / np.sqrt(s2 + d2)
     c_in    = 1.0 / np.sqrt(s2 + d2)
-    c_noise = float(np.log(sigma) / 4.0)
+    c_noise = float(np.log(sigma) / 4.0) if sigma > 0 else 0.0
+    return tf.constant([c_skip, c_out, c_in, c_noise, float(sigma)], dtype=tf.float32)
 
-    x_in = tf.cast(c_in * x, tf.float32)
-    t_in = tf.fill([n], tf.constant(c_noise, dtype=tf.float32))
 
-    # CFG: single concatenated forward pass to halve kernel launches
-    x_cat    = tf.concat([x_in, x_in], axis=0)
-    t_cat    = tf.concat([t_in, t_in], axis=0)
-    l_cat    = tf.concat([uncond_labels, cond_labels], axis=0)
-    mask_cat = tf.concat([mask_batch, mask_batch], axis=0)
-    F_both, _ = model([x_cat, t_cat, l_cat, mask_cat], training=False)
-    F_both = tf.cast(F_both, tf.float32)
-    # uncond is first half, cond is second half (matches order in dataset CFG dropout)
-    F_cfg = F_both[:n] + guidance_scale * (F_both[n:] - F_both[:n])
+def _denoise(model, x, k, cond_labels, uncond_labels, guidance_scale, mask_batch, guided):
+    """Run a single denoiser call at the noise level packed in k (see _precond).
 
-    D = tf.constant(c_skip, dtype=tf.float32) * x + tf.constant(c_out, dtype=tf.float32) * F_cfg
-    d = (x - D) / tf.constant(float(sigma), dtype=tf.float32)
-    return D, d
+    guided=True runs the CFG pair as one concatenated [uncond; cond] forward pass.
+    guided=False runs the conditional half alone: at w=1 the CFG combination
+    F_u + w*(F_c - F_u) is exactly F_c, so the unconditional half is pure waste.
+
+    Returns:
+        d: ODE direction  d = (x - D) / σ,  with  D(x, σ, c) = c_skip*x + c_out*F_cfg
+    """
+    c_skip, c_out, c_in, c_noise, sigma = tf.unstack(k)
+    n = tf.shape(x)[0]
+    x_in = c_in * x
+    t_in = tf.fill([n], c_noise)
+
+    if guided:
+        x_cat    = tf.concat([x_in, x_in], axis=0)
+        t_cat    = tf.concat([t_in, t_in], axis=0)
+        l_cat    = tf.concat([uncond_labels, cond_labels], axis=0)
+        mask_cat = tf.concat([mask_batch, mask_batch], axis=0)
+        F_both, _ = model([x_cat, t_cat, l_cat, mask_cat], training=False)
+        F_both = tf.cast(F_both, tf.float32)
+        # uncond is first half, cond is second half (matches order in dataset CFG dropout)
+        F_cfg = F_both[:n] + guidance_scale * (F_both[n:] - F_both[:n])
+    else:
+        F_cfg, _ = model([x_in, t_in, cond_labels, mask_batch], training=False)
+        F_cfg = tf.cast(F_cfg, tf.float32)
+
+    D = c_skip * x + c_out * F_cfg
+    return (x - D) / sigma
+
+
+# Compiled Heun steps, per model. Calling the Keras model eagerly costs ~0.5 s of
+# Python/op dispatch per call regardless of batch size (measured on Metal: 750 ms
+# eager vs 236 ms compiled at batch 2), and a 40-step sample is 79 calls. The batch
+# dimension is None in the signature, so a ragged last chunk or a new request size
+# reuses the same graph instead of retracing.
+_STEP_FNS = weakref.WeakKeyDictionary()
+
+
+def _heun_step_fn(model, label_shape, image_shape, guided, final):
+    fns = _STEP_FNS.setdefault(model, {})
+    key = (tuple(label_shape), tuple(image_shape), guided, final)
+    if key not in fns:
+        img = tf.TensorSpec([None, *image_shape], tf.float32)
+        lab = tf.TensorSpec([None, *label_shape], tf.int32)
+        vec = tf.TensorSpec([5], tf.float32)
+        scalar = tf.TensorSpec([], tf.float32)
+
+        @tf.function(input_signature=[img, vec, vec, scalar, lab, lab, scalar, img])
+        def step(x, k, k_next, h, cond_labels, uncond_labels, guidance_scale, mask_batch):
+            # 1st eval: ODE direction at (x, σ_i), then the Euler predictor
+            d_i = _denoise(model, x, k, cond_labels, uncond_labels, guidance_scale,
+                           mask_batch, guided)
+            x_euler = (x + h * d_i) * mask_batch   # enforce structural zeros after Euler step
+            if final:
+                # Final step σ → 0: Euler only (corrector would divide by zero)
+                return x_euler * mask_batch
+            # 2nd eval: Heun corrector at (x̂, σ_{i+1})
+            d_next = _denoise(model, x_euler, k_next, cond_labels, uncond_labels,
+                              guidance_scale, mask_batch, guided)
+            return (x + h * (d_i + d_next) / 2.0) * mask_batch   # re-enforce after each step
+
+        fns[key] = step
+    return fns[key]
 
 
 def sample_edm_batch(model, class_labels, num_classes, sigmas, sigma_data=0.139,
                      guidance_scale=3.0, image_size=128, occupancy_mask=None,
-                     null_tokens=None, uncond_labels=None):
+                     null_tokens=None, uncond_labels=None, seed=None, row_offset=0):
     """Generate a batch of images via the EDM 2nd-order Heun ODE sampler.
 
     Starts from pure Gaussian noise x ~ N(0, sigma_max²·I) masked to occupied
@@ -87,6 +136,8 @@ def sample_edm_batch(model, class_labels, num_classes, sigmas, sigma_data=0.139,
         sigmas: descending σ array from edm_sigma_schedule(), last element must be 0.
         sigma_data: std of occupied training positions (must match training config).
         guidance_scale: CFG scale. 1.0 = no guidance, 3.0–7.0 = typical range.
+                     At exactly 1.0 the unconditional branch is skipped, halving
+                     the model work (see _denoise).
         image_size: spatial resolution H=W.
         occupancy_mask: (H, W, C) float32 tensor or None. If None a dense all-ones
                         mask is used (backward compatible with single-channel models).
@@ -99,6 +150,14 @@ def sample_edm_batch(model, class_labels, num_classes, sigmas, sigma_data=0.139,
                      keeps the others at their conditional values, and the
                      (cond - uncond) difference isolates that one attribute's
                      direction instead of the whole conditioning vector's.
+        seed: if given, row j's starting noise is drawn statelessly from
+                     (seed, row_offset + j), so a row's sample does not depend on
+                     the batch it lands in. Use this instead of tf.random.set_seed
+                     wherever sampling repeats in one process: set_seed clears
+                     TF's kernel cache, which throws away the compiled step and
+                     makes the next call rebuild it. None keeps the old behaviour
+                     (tf.random.normal from the global seed).
+        row_offset: index of this batch's first row in the whole request.
 
     Returns:
         numpy array, shape [N, H, W, C], values in [0, 1].
@@ -114,8 +173,13 @@ def sample_edm_batch(model, class_labels, num_classes, sigmas, sigma_data=0.139,
     mask_batch = tf.tile(mask[None], [n, 1, 1, 1])          # (n, H, W, C)
 
     # Start from noise in occupied channels only; structural zeros stay 0
-    x = tf.random.normal([n, image_size, image_size, in_channels],
-                         dtype=tf.float32) * float(sigmas[0]) * mask_batch
+    shape = [image_size, image_size, in_channels]
+    if seed is None:
+        noise = tf.random.normal([n, *shape], dtype=tf.float32)
+    else:
+        noise = tf.stack([tf.random.stateless_normal(shape, seed=[int(seed), row_offset + j])
+                          for j in range(n)])
+    x = noise * float(sigmas[0]) * mask_batch
 
     cond_labels = tf.constant(class_labels, dtype=tf.int32)
     if uncond_labels is not None:
@@ -136,28 +200,17 @@ def sample_edm_batch(model, class_labels, num_classes, sigmas, sigma_data=0.139,
     else:
         uncond_labels = tf.fill([n], tf.constant(num_classes, dtype=tf.int32))
 
+    guided = float(guidance_scale) != 1.0
+    w = tf.constant(float(guidance_scale), dtype=tf.float32)
+    image_shape = (image_size, image_size, in_channels)
     for i in range(len(sigmas) - 1):
         sigma      = float(sigmas[i])
         sigma_next = float(sigmas[i + 1])
-
-        # 1st eval: ODE direction at (x, σ_i)
-        _, d_i = _denoise(model, x, sigma, cond_labels, uncond_labels,
-                          guidance_scale, sigma_data, n, mask_batch)
-
-        # Euler predictor
-        x_euler = x + (sigma_next - sigma) * d_i
-        x_euler = x_euler * mask_batch   # enforce structural zeros after Euler step
-
-        if sigma_next > 0.0:
-            # 2nd eval: Heun corrector at (x̂, σ_{i+1})
-            _, d_next = _denoise(model, x_euler, sigma_next, cond_labels, uncond_labels,
-                                 guidance_scale, sigma_data, n, mask_batch)
-            x = x + (sigma_next - sigma) * (d_i + d_next) / 2.0
-        else:
-            # Final step σ → 0: Euler only (corrector would divide by zero)
-            x = x_euler
-
-        x = x * mask_batch   # re-enforce after each step
+        final = not sigma_next > 0.0
+        step = _heun_step_fn(model, cond_labels.shape[1:], image_shape, guided, final)
+        x = step(x, _precond(sigma, sigma_data), _precond(sigma_next, sigma_data),
+                 tf.constant(sigma_next - sigma, dtype=tf.float32),
+                 cond_labels, uncond_labels, w, mask_batch)
 
     x = tf.clip_by_value(x, 0.0, 1.0)
     x = x * mask_batch   # final re-enforcement after clip
@@ -203,7 +256,7 @@ def load_model(config, checkpoint_path):
 
 def generate_conditioned_batch(model, config, class_labels, guidance_scale=3.0,
                                num_steps=40, batch_size=32, occupancy_mask=None,
-                               uncond_labels=None, verbose=True):
+                               uncond_labels=None, verbose=True, seed=None, row_offset=0):
     """Generate one image per row of `class_labels`, in chunks.
 
     generate_dataset_edm enumerates classes and makes N of each. This instead
@@ -215,7 +268,7 @@ def generate_conditioned_batch(model, config, class_labels, guidance_scale=3.0,
     quality.
 
     Works for both conditioning schemes — class_labels is [N] on the flat path
-    and [N, A] on the factorized one.
+    and [N, A] on the factorized one. seed/row_offset: see sample_edm_batch.
 
     Returns:
         float32 [N, H, W, C] in [0, 1].
@@ -250,6 +303,8 @@ def generate_conditioned_batch(model, config, class_labels, guidance_scale=3.0,
             guidance_scale=guidance_scale,
             image_size=config['image_size'],
             occupancy_mask=occupancy_mask,
+            seed=seed,
+            row_offset=row_offset + sl.start,
         )
         if verbose:
             print(f"    generated {sl.stop}/{len(labels)}", flush=True)
