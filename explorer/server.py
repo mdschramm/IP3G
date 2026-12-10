@@ -116,6 +116,11 @@ from explorer.store import NULL, Layout, Store, apply_filter, parse_filter  # no
 DIAG_ROOT = "output/diffusion/diagnostic/rnaseqdb"
 DEFAULT_CHECKPOINT = f"{DIAG_ROOT}/checkpoints/diffusion_model_ema.weights.h5"
 SENTINELS = ("unknown", "not_applicable")
+# Bump when static/app.js starts relying on a new endpoint, together with API_VERSION
+# there. The page serves from the laptop's checkout while this server runs whatever
+# image the VM last pulled, so the two drift apart; a mismatch shows a redeploy banner.
+# 2: /api/facets and /api/datasets/<id>/facets (cascading filters).
+API_VERSION = 2
 
 
 class Context:
@@ -328,6 +333,7 @@ def create_app(ctx: Context) -> FastAPI:
             "warnings": ctx.warnings, "devices": ctx.devices, "rate": ctx.rate,
             "model_loaded": ctx.model is not None, "checkpoint": ctx.checkpoint,
             "explorer_dir": ctx.explorer_dir, "default_guidance": 1.0,
+            "api_version": API_VERSION,
         })
 
     @app.get("/api/vocab")

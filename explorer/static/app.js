@@ -2,6 +2,8 @@
 /* IP3G explorer UI. Talks to the local control app (/local/*, same origin) and to
    the explorer API on the VM through the SSH tunnel (S.api, CORS-enabled). */
 
+// Must match API_VERSION in explorer/server.py; see the comment there.
+const API_VERSION = 2;
 const S = {
   api: "http://localhost:8765/api",
   vocab: null,
@@ -134,10 +136,12 @@ function settleCascade(F, attrs, sel, keepZero = false) {
     sel[bad.name] = "";
   }
 }
+// counts == null (a server without the facets endpoint): every level, uncounted.
 function fillSelect(s, a, counts, value, anyLabel, showZero = false) {
-  const opts = a.levels.map((l, i) => [l, counts[i]]).filter(([l, c]) => c > 0 || showZero || l === value);
+  const opts = a.levels.map((l, i) => [l, counts ? counts[i] : null])
+    .filter(([l, c]) => c == null || c > 0 || showZero || l === value);
   s.innerHTML = `<option value="">${anyLabel}</option>` + opts.map(([l, c]) =>
-    `<option value="${esc(l)}">${esc(l)} · ${c ? c.toLocaleString() : "0, extrapolation"}</option>`).join("");
+    `<option value="${esc(l)}">${esc(l)}${c == null ? "" : ` · ${c ? c.toLocaleString() : "0, extrapolation"}`}</option>`).join("");
   s.value = value || "";
 }
 // A dataset's own label facets (levels it holds, incl. <null> and split), keyed by
@@ -175,9 +179,26 @@ async function pollStatus() {
     setPill("#pill-api", a.reachable ? (a.error ? "bad" : a.ready ? "good" : "warn") : "",
       a.reachable ? (a.error ? "API error" : a.ready ? "API ready" : "API loading") : "API offline");
     if (a.reachable) S.health = await api("/health").catch(() => S.health);
+    staleBanner(a.reachable && S.health ? S.health.api_version ?? 1 : null);
   } catch (e) {
     setPill("#pill-vm", "bad", "control app offline");
   }
+}
+// The page comes from this checkout; the server runs whatever image the VM last
+// pulled. When they disagree, say so on every page instead of letting a feature
+// quietly not appear.
+function staleBanner(serverVersion) {
+  let el = $("#stale-banner");
+  if (serverVersion == null || serverVersion === API_VERSION) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "stale-banner";
+    $("main").before(el);
+  }
+  const older = serverVersion < API_VERSION;
+  el.innerHTML = banner("warn", older
+    ? `The explorer server on the VM runs older code than this page (server API v${serverVersion}, page v${API_VERSION}), so newer features are missing: the Generate and Datasets dropdowns do not cascade or show counts. Redeploy: run <code>/deploy</code> (or <code>push_gcloud_image_fast</code>), then <b>Prepare VM</b> and restart the server on the Control page.`
+    : `This page is older than the explorer server (page API v${API_VERSION}, server v${serverVersion}). Pull the latest code and restart the control app.`);
 }
 
 /* ---------- router ---------- */
@@ -438,8 +459,11 @@ async function renderDataset(id) {
   const all = await api("/datasets");
   const d = all.find((x) => x.id === id);
   if (!d) throw new Error(`no dataset ${id}`);
-  const F = await datasetFacets(id, d.n);
-  const fattrs = facetAttrs(F);
+  const F = await datasetFacets(id, d.n).catch(() => null);  // null: old server
+  const voc = F ? null : await vocab();
+  const fattrs = F ? facetAttrs(F) : [
+    ...voc.attributes.map((a) => ({ name: a.name, levels: d.kind === "real" ? a.levels : [...a.levels, voc.null] })),
+    ...(d.kind === "real" ? [{ name: "split", levels: ["train", "test"] }] : [])];
   view().innerHTML = `
   <div class="card">
     <h2>${esc(id)} <span class="muted small">${esc(d.kind)} · ${d.n?.toLocaleString() ?? "?"} samples</span></h2>
@@ -495,6 +519,7 @@ async function renderDataset(id) {
   // lists only levels present among rows matching the filters before it.
   const refilter = () => {
     const sel = Object.fromEntries($$("#filters select").map((s) => [s.dataset.col, s.value]));
+    if (!F) { $$("#filters select").forEach((s, j) => fillSelect(s, fattrs[j], null, sel[fattrs[j].name], "any")); return; }
     const fc = settleCascade(F, fattrs, sel);
     $$("#filters select").forEach((s, j) => fillSelect(s, fattrs[j], fc.counts[j], sel[fattrs[j].name], "any"));
     $("#filter-note").textContent = fc.cleared.length
@@ -513,7 +538,7 @@ async function renderDataset(id) {
    Generate
    ===================================================================== */
 async function renderGenerate() {
-  const [voc, F] = await Promise.all([vocab(), facets()]);
+  const [voc, F] = await Promise.all([vocab(), facets().catch(() => null)]);  // null: old server
   const attrs = voc.attributes;
   view().innerHTML = `
   <div class="grid2">
@@ -591,6 +616,12 @@ async function renderGenerate() {
       const v = initial && !initial.target ? initial[s.dataset.attr] || "" : s.value;
       sel[s.dataset.attr] = swept ? "" : v;
     });
+    if (!F) {
+      sels.forEach((s) => fillSelect(s, attrs.find((a) => a.name === s.dataset.attr), null,
+        sel[s.dataset.attr], mode === "grid" ? "&lt;null&gt;" : "any"));
+      $("#facet-status").innerHTML = `<span class="muted">No counts or cascading: the server predates this page (see the banner above).</span>`;
+      return;
+    }
     const fc = settleCascade(F, attrs, sel, extrap);
     sels.forEach((s) => {
       const j = attrs.findIndex((a) => a.name === s.dataset.attr);
